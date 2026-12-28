@@ -17,7 +17,7 @@ The API uses Express, TypeScript, MongoDB, Helmet, CORS, and `jose`. It independ
 - **Test credentials:** None configured. The client repository contains an operator-controlled initial-admin bootstrap command.
 - **Client repository:** https://github.com/Junaid-redart/bechedaw-client
 - **Server repository:** https://github.com/Junaid-redart/bechedaw-server
-- **Git/commit history:** The server main branch has 2 honest commits (existing-project import and submission-status documentation); the PDF's 12 meaningful server commit requirement is not met. The two repositories have separate histories.
+- **Git/commit history:** The server main branch is at 3 genuine commits after this deployment-blueprint/status update; the PDF's 12 meaningful server commit requirement is not met. The two repositories have separate histories.
 - **Implemented:** Express/MongoDB foundation, liveness/readiness, BetterAuth-compatible JWT verification, fail-closed authentication, admin/user/approved-seller RBAC, profile and seller-application APIs, encrypted private GridFS identity documents, category/listing management, public approved-only listing reads, advanced server-side search, persistent wishlist, transactional order placement and event notifications, role-scoped order transitions, buyer/seller/admin analytics, reviews and moderation, backend-only Gemini shopping assistant, buyer/seller dashboards, detailed admin order search, profile updates, and Stripe test-mode payment workflows.
 - **Locally verified in the latest run:** TypeScript build, standalone typecheck, and server tests passed (49 passed, 1 opt-in MongoDB transaction test skipped); the offline production dependency audit reported zero vulnerabilities. The order/notification transaction integration test was also run separately against the verified `bechedaw_isolated_test` database and passed (1/1); its order, seller, listing, and notification fixtures were cleaned up and a read-only post-run count returned zero for all relevant records and private GridFS files/chunks.
 - **Pending verification:** Authenticated visual browser workflows, authenticated Admin Transactions search/detail against fresh isolated fixtures, and live Gemini requests. Admin Orders filters/details and the private MongoDB/GridFS upload/download round-trip were verified against the isolated test database in earlier runs. Existing Stripe Test Mode checkout/refund verification is documented; no Stripe provider request was made in the latest run. Separate email/push notification delivery is not implemented; order notifications are available in-app.
@@ -40,6 +40,10 @@ Configure `BETTER_AUTH_JWKS_URL`, `BETTER_AUTH_ISSUER`, and `BETTER_AUTH_AUDIENC
 ```powershell
 node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 ```
+
+## Render deployment blueprint
+
+`render.yaml` defines the Node web service build/start commands and readiness path. Its production database, CORS, BetterAuth URL/JWKS, document-encryption, Stripe Test Mode, and Gemini values are marked `sync: false` and must be supplied through the Render dashboard. Do not use the local isolated test database URI or local encryption key. The blueprint is prepared, but no Render account/service or production URL is configured or verified.
 
 The server environment template lists every supported variable with placeholder values. `STRIPE_SECRET_KEY` must use the Stripe test-mode prefix; `STRIPE_WEBHOOK_SECRET` is the test listener signing secret. `GEMINI_API_KEY` is server-only and optional; `GEMINI_MODEL` is optional and defaults in code. Never copy populated credentials into source control or the client environment.
 
