@@ -1,0 +1,377 @@
+import assert from "node:assert/strict";
+import { once } from "node:events";
+import { ObjectId } from "mongodb";
+import { test } from "node:test";
+import { app } from "../dist/app.js";
+import {
+  answerMarketplaceQuestion,
+  assistantListingSearchFilter,
+  detectAssistantIntent,
+  findActiveCategories,
+  findEligibleListings,
+  parseAssistantModelOutput,
+} from "../dist/modules/assistant/assistant.service.js";
+import {
+  dashboardMonthRange,
+  fillDashboardMonths,
+  getAdminDashboardAnalyticsFromDatabase,
+  getBuyerMonthlyAnalyticsFromDatabase,
+  getSellerMonthlyAnalyticsFromDatabase,
+} from "../dist/modules/dashboard/dashboard.analytics.js";
+
+const now = new Date("2026-02-28T23:59:59.000Z");
+
+test("dashboard analytics uses a rolling twelve-month UTC window and zero-fills missing months", () => {
+  const range = dashboardMonthRange(now);
+  assert.equal(range.start.toISOString(), "2025-03-01T00:00:00.000Z");
+  assert.equal(range.end.toISOString(), "2026-03-01T00:00:00.000Z");
+
+  const months = fillDashboardMonths([
+    { _id: "2025-03", orders: 2, revenue: 150 },
+    { _id: "2026-02", orders: 1, revenue: 0 },
+  ], now);
+  assert.equal(months.length, 12);
+  assert.equal(months[0]._id, "2025-03");
+  assert.equal(months[0].orders, 2);
+  assert.equal(months[0].revenue, 150);
+  assert.equal(months[1].orders, 0);
+  assert.equal(months.at(-1)?._id, "2026-02");
+});
+
+test("buyer monthly dashboard values come from buyer-scoped paid-order aggregation", async () => {
+  let pipeline;
+  const database = {
+    collection(name) {
+      assert.equal(name, "orders");
+      return {
+        aggregate(receivedPipeline) {
+          pipeline = receivedPipeline;
+          return { async toArray() { return [{ _id: "2026-02", orders: 2, revenue: 900 }]; } };
+        },
+      };
+    },
+  };
+  const rows = await getBuyerMonthlyAnalyticsFromDatabase(database, "buyer-1", now);
+  assert.equal(rows.length, 12);
+  assert.equal(rows.at(-1).orders, 2);
+  assert.equal(rows.at(-1).revenue, 900);
+  assert.equal(rows[0].orders, 0);
+  assert.equal(pipeline[0].$match.buyerId, "buyer-1");
+  assert.deepEqual(pipeline[1].$group.revenue.$sum.$cond[0], { $eq: ["$paymentStatus", "paid"] });
+});
+
+test("assistant recognizes natural-language product requests and separates FAQs", () => {
+  assert.equal(detectAssistantIntent("Do you have a used bicycle?"), "listing");
+  assert.equal(detectAssistantIntent("I need an affordable laptop"), "listing");
+  assert.equal(detectAssistantIntent("Find a refurbished camera under BDT 20,000"), "listing");
+  assert.equal(detectAssistantIntent("Show listings for cameras"), "listing");
+  assert.equal(detectAssistantIntent("Which category should I browse?"), "category");
+  assert.equal(detectAssistantIntent("How do reviews work?"), "reviews");
+  assert.equal(detectAssistantIntent("How do I buy an item?"), "buying");
+
+  const bicycleFilter = assistantListingSearchFilter("Do you have a used bicycle?");
+  assert.equal(bicycleFilter.status, "approved");
+  assert.equal(bicycleFilter.condition, "used");
+  assert.deepEqual(bicycleFilter.deletedAt, { $exists: false });
+  assert.ok(bicycleFilter.$or.some((clause) => clause.title?.source === "bicycle"));
+
+  const laptopFilter = assistantListingSearchFilter("I need an affordable laptop");
+  assert.ok(laptopFilter.$or.some((clause) => clause.title?.source === "laptop"));
+  const cameraFilter = assistantListingSearchFilter("Find a refurbished camera under BDT 20,000");
+  assert.deepEqual(cameraFilter.price, { $lte: 20_000 });
+  assert.equal(cameraFilter.condition, "refurbished");
+  assert.deepEqual(cameraFilter.$or.map((clause) => Object.values(clause)[0].source), ["camera", "camera"]);
+  assert.equal(assistantListingSearchFilter("How do reviews work?"), null);
+});
+
+test("eligible listing lookup filters availability and returns only canonical safe fields", async () => {
+  const categoryId = new ObjectId();
+  const sellerObjectId = new ObjectId();
+  const sellerId = String(sellerObjectId);
+  let listingFilter;
+  let categoryFilter;
+  let sellerFilter;
+  const listingRecord = {
+    _id: new ObjectId(),
+    categoryId,
+    title: "Used bicycle",
+    description: "A bicycle in good condition.",
+    images: ["private-field-not-forwarded"],
+    price: 12_500,
+    condition: "used",
+    location: "Dhaka",
+    sellerId,
+    status: "approved",
+    createdAt: now,
+  };
+  const database = {
+    collection(name) {
+      if (name === "listings") return {
+        find(filter) {
+          listingFilter = filter;
+          return { sort() { return this; }, limit() { return this; }, async toArray() { return [listingRecord]; } };
+        },
+      };
+      if (name === "categories") return {
+        find(filter) {
+          categoryFilter = filter;
+          return { project() { return this; }, async toArray() { return [{ _id: categoryId, name: "Bicycles" }]; } };
+        },
+      };
+      if (name === "users") return {
+        find(filter) {
+          sellerFilter = filter;
+          return { project() { return this; }, async toArray() { return [{ _id: sellerObjectId, name: "Verified Seller" }]; } };
+        },
+      };
+      throw new Error(`Unexpected collection: ${name}`);
+    },
+  };
+
+  const candidates = await findEligibleListings("Do you have a used bicycle?", database);
+  assert.equal(listingFilter.status, "approved");
+  assert.deepEqual(listingFilter.deletedAt, { $exists: false });
+  assert.equal(categoryFilter.isActive, true);
+  assert.equal(sellerFilter.role, "seller");
+  assert.equal(sellerFilter.sellerStatus, "approved");
+  assert.equal(sellerFilter.isBanned, false);
+  assert.deepEqual(candidates, [{
+    id: String(listingRecord._id),
+    categoryId: String(categoryId),
+    title: "Used bicycle",
+    price: 12_500,
+    condition: "used",
+    location: "Dhaka",
+    category: "Bicycles",
+    sellerName: "Verified Seller",
+  }]);
+});
+
+test("empty eligible listing matches return a safe empty response without calling Gemini", async () => {
+  let providerCalled = false;
+  const response = await answerMarketplaceQuestion("Do you have a used bicycle?", [], {
+    findListings: async () => [],
+    generateModelOutput: async () => { providerCalled = true; return "{}"; },
+  });
+  assert.match(response.answer, /couldn't match your request/i);
+  assert.deepEqual(response.recommendations, []);
+  assert.deepEqual(response.categorySuggestions, []);
+  assert.equal(providerCalled, false);
+});
+
+test("active category suggestions come only from active category records", async () => {
+  const categoryId = new ObjectId();
+  let filter;
+  const database = {
+    collection(name) {
+      assert.equal(name, "categories");
+      return {
+        find(receivedFilter) {
+          filter = receivedFilter;
+          return {
+            sort() { return this; },
+            limit() { return this; },
+            project() { return this; },
+            async toArray() { return [{ _id: categoryId, name: "Photography" }]; },
+          };
+        },
+      };
+    },
+  };
+  assert.deepEqual(await findActiveCategories(database), [{ id: String(categoryId), name: "Photography" }]);
+  assert.deepEqual(filter, { isActive: true });
+});
+
+test("assistant accepts only canonical listing/category IDs and rejects model prose", () => {
+  const listing = {
+    id: "0123456789abcdef01234567",
+    categoryId: "1123456789abcdef01234567",
+    title: "Used camera",
+    price: 18_000,
+    condition: "used",
+    location: "Dhaka",
+    category: "Photography",
+    sellerName: "Seller",
+  };
+  const category = { id: listing.categoryId, name: "Photography" };
+  const result = parseAssistantModelOutput(JSON.stringify({
+    listingIds: [listing.id],
+    categoryIds: [category.id],
+  }), [listing], [category]);
+  assert.deepEqual(result, { recommendations: [listing], categorySuggestions: [category] });
+  assert.throws(() => parseAssistantModelOutput("{not-json", [listing]), { code: "ASSISTANT_RESPONSE_INVALID" });
+  assert.throws(() => parseAssistantModelOutput(JSON.stringify({
+    answer: "This camera costs BDT 1 and is in stock.",
+    listingIds: [listing.id],
+    categoryIds: [],
+  }), [listing]), { code: "ASSISTANT_RESPONSE_INVALID" });
+  assert.throws(() => parseAssistantModelOutput(JSON.stringify({
+    listingIds: ["fedcba987654321001234567"],
+    categoryIds: [],
+  }), [listing]), { code: "ASSISTANT_RESPONSE_INVALID" });
+  assert.throws(() => parseAssistantModelOutput(JSON.stringify({
+    listingIds: [],
+    categoryIds: ["fedcba987654321001234567"],
+  }), [], [category]), { code: "ASSISTANT_RESPONSE_INVALID" });
+});
+
+test("all FAQ answers are server-authored and cannot contain model product claims", async () => {
+  let providerCalled = false;
+  const response = await answerMarketplaceQuestion("How do payments work?", [], {
+    generateModelOutput: async () => { providerCalled = true; return "unsupported product claims"; },
+  });
+  assert.match(response.answer, /server verifies payment/i);
+  assert.deepEqual(response.recommendations, []);
+  assert.equal(providerCalled, false);
+});
+
+test("buying, selling, payment, review, and condition/pricing FAQs use approved responses", async () => {
+  const cases = [
+    ["How do I buy?", /buyer dashboard/],
+    ["How do I become a seller?", /seller application/],
+    ["How do payments work?", /server verifies payment/],
+    ["How do reviews work?", /after it is delivered/],
+    ["How is listing pricing and condition shown?", /recorded condition and price in BDT/],
+  ];
+  for (const [message, expected] of cases) {
+    const response = await answerMarketplaceQuestion(message, []);
+    assert.match(response.answer, expected);
+    assert.deepEqual(response.recommendations, []);
+  }
+});
+
+test("category suggestions are selected from actual active categories and returned canonically", async () => {
+  const category = { id: "0123456789abcdef01234567", name: "Photography" };
+  const response = await answerMarketplaceQuestion("Which categories should I browse?", [], {
+    apiKey: "test-only-placeholder",
+    findCategories: async () => [category],
+    generateModelOutput: async () => JSON.stringify({ listingIds: [], categoryIds: [category.id] }),
+  });
+  assert.match(response.answer, /active marketplace categories/i);
+  assert.deepEqual(response.categorySuggestions, [category]);
+});
+
+test("Gemini provider failures map to a safe service error", async () => {
+  const originalConsoleError = console.error;
+  console.error = () => {};
+  try {
+    await assert.rejects(answerMarketplaceQuestion("Which category should I browse?", [], {
+      apiKey: "test-only-placeholder",
+      findCategories: async () => [{ id: "0123456789abcdef01234567", name: "Photography" }],
+      generateModelOutput: async () => { throw new Error("provider detail must not escape"); },
+    }), (error) => error.code === "ASSISTANT_PROVIDER_FAILED"
+      && error.statusCode === 502
+      && !error.message.includes("provider detail"));
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
+test("seller monthly analytics uses a mocked paid-order pipeline and zero-fills months", async () => {
+  let pipeline;
+  const database = {
+    collection(name) {
+      assert.equal(name, "orders");
+      return {
+        aggregate(receivedPipeline) {
+          pipeline = receivedPipeline;
+          return { async toArray() { return [{ _id: "2026-02", orders: 3, revenue: 450 }]; } };
+        },
+      };
+    },
+  };
+  const rows = await getSellerMonthlyAnalyticsFromDatabase(database, "seller-1", now);
+  assert.equal(rows.length, 12);
+  assert.equal(rows.at(-1).orders, 3);
+  assert.equal(rows.at(-1).revenue, 450);
+  assert.equal(rows[0].orders, 0);
+  assert.equal(pipeline[0].$match.sellerId, "seller-1");
+  assert.deepEqual(pipeline[1].$group.revenue.$sum.$cond[0], { $eq: ["$paymentStatus", "paid"] });
+});
+
+test("admin analytics combines approved sellers and pending applications", async () => {
+  const aggregateCalls = [];
+  const database = {
+    collection(name) {
+      let aggregateIndex = 0;
+      const aggregateResults = {
+        orders: [
+          [{ totalOrders: 4, totalRevenue: 500 }],
+          [{ _id: "2026-02", orders: 2, revenue: 500 }],
+        ],
+        listings: [
+          [{ status: "approved", count: 3 }, { status: "pending", count: 1 }, { status: "sold", count: 2 }],
+          [{ _id: "2026-02", listings: 2 }],
+          [{ categoryId: "cat-1", name: "Photography", count: 3 }],
+        ],
+        sellerApplications: [[{
+          submitted: [{ _id: "2026-02", applications: 2 }],
+          approved: [{ _id: "2026-02", approvals: 1 }],
+        }]],
+      };
+      return {
+        async countDocuments(filter) {
+          if (name === "users" && !filter.role) return 10;
+          if (name === "users" && filter.role === "seller") {
+            assert.equal(filter.sellerStatus, "approved");
+            return 3;
+          }
+          if (name === "sellerApplications") {
+            assert.equal(filter.status, "pending");
+            return 2;
+          }
+          throw new Error(`Unexpected count collection: ${name}`);
+        },
+        aggregate(pipeline) {
+          aggregateCalls.push({ name, pipeline });
+          const result = aggregateResults[name]?.[aggregateIndex++];
+          return { async toArray() { return result ?? []; } };
+        },
+      };
+    },
+  };
+
+  const result = await getAdminDashboardAnalyticsFromDatabase(database, now);
+  assert.deepEqual(result.overview, {
+    totalUsers: 10,
+    totalSellers: 5,
+    pendingSellerApplications: 2,
+    totalListings: 6,
+    activeListings: 3,
+    pendingListings: 1,
+    soldListings: 2,
+    totalOrders: 4,
+    totalRevenue: 500,
+  });
+  assert.equal(result.monthlyOrdersAndRevenue.at(-1).revenue, 500);
+  assert.equal(result.monthlyListings.at(-1).listings, 2);
+  assert.equal(result.sellerApplicationTrends.at(-1).applications, 2);
+  assert.equal(result.sellerApplicationTrends.at(-1).approvals, 1);
+  assert.deepEqual(result.popularCategories, [{ categoryId: "cat-1", name: "Photography", count: 3 }]);
+  assert.ok(aggregateCalls.some(({ name, pipeline }) => name === "orders" && pipeline.some((stage) => stage.$group)));
+  assert.ok(aggregateCalls.some(({ name, pipeline }) => name === "listings" && pipeline.some((stage) => stage.$lookup?.from === "categories")));
+  assert.ok(aggregateCalls.some(({ name, pipeline }) => name === "sellerApplications" && pipeline[0].$facet));
+  const popularCategoryPipeline = aggregateCalls.filter(({ name }) => name === "listings").at(-1).pipeline;
+  assert.deepEqual(popularCategoryPipeline[0].$match.status.$in, ["approved", "active"]);
+});
+
+test("admin analytics and assistant endpoints are not accessible without authentication", async (t) => {
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  }));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const baseUrl = `http://127.0.0.1:${address.port}`;
+  const [analytics, assistant] = await Promise.all([
+    fetch(`${baseUrl}/api/dashboard/admin`),
+    fetch(`${baseUrl}/api/assistant`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ message: "How do reviews work?" }),
+    }),
+  ]);
+  assert.equal(analytics.status, 401);
+  assert.equal(assistant.status, 401);
+});
