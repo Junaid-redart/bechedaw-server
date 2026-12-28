@@ -1,0 +1,9 @@
+.git
+.env*
+node_modules
+dist
+coverage
+tests
+*.tsbuildinfo
+README.md
+render.yaml

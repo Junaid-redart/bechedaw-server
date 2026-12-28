@@ -5,8 +5,8 @@ import { env } from "./config/env.js";
 async function startServer(): Promise<void> {
   await connectToDatabase();
 
-  const server = app.listen(env.port, () => {
-    console.info(`Bechedaw API listening on http://localhost:${env.port}`);
+  const server = app.listen(env.port, "0.0.0.0", () => {
+    console.info(`Bechedaw API listening on 0.0.0.0:${env.port}.`);
   });
 
   const shutdown = (signal: NodeJS.Signals) => {
