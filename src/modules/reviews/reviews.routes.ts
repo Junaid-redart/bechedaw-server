@@ -18,6 +18,74 @@ import { insertReviewOnce } from "./review.service.js";
 
 export const reviewsRouter = Router();
 
+reviewsRouter.get("/testimonials", async (_request, response, next) => {
+  try {
+    const items = await getDatabase().collection<ReviewRecord>("reviews").aggregate<{
+      rating: number;
+      comment: string;
+      createdAt: Date;
+      listingTitle: string;
+      reviewerName: string;
+      sellerName: string;
+    }>([
+      { $match: { removedAt: { $exists: false } } },
+      {
+        $lookup: {
+          from: "orders",
+          localField: "orderId",
+          foreignField: "_id",
+          as: "order",
+        },
+      },
+      { $unwind: "$order" },
+      { $match: { "order.status": "delivered" } },
+      { $sort: { createdAt: -1, _id: -1 } },
+      { $limit: 6 },
+      {
+        $lookup: {
+          from: "users",
+          let: { userId: "$buyerId" },
+          pipeline: [
+            { $match: { $expr: { $eq: [{ $toString: "$_id" }, "$$userId"] } } },
+            { $project: { _id: 0, name: 1 } },
+          ],
+          as: "reviewer",
+        },
+      },
+      {
+        $lookup: {
+          from: "users",
+          let: { userId: "$sellerId" },
+          pipeline: [
+            { $match: { $expr: { $eq: [{ $toString: "$_id" }, "$$userId"] } } },
+            { $project: { _id: 0, name: 1, businessName: 1 } },
+          ],
+          as: "seller",
+        },
+      },
+      {
+        $project: {
+          _id: 0,
+          rating: 1,
+          comment: 1,
+          createdAt: 1,
+          listingTitle: { $ifNull: ["$order.listing.title", "Marketplace purchase"] },
+          reviewerName: { $ifNull: [{ $arrayElemAt: ["$reviewer.name", 0] }, "Community buyer"] },
+          sellerName: {
+            $ifNull: [
+              { $arrayElemAt: ["$seller.businessName", 0] },
+              { $ifNull: [{ $arrayElemAt: ["$seller.name", 0] }, "Community seller"] },
+            ],
+          },
+        },
+      },
+    ]).toArray();
+    response.json({ items });
+  } catch (error) {
+    next(error);
+  }
+});
+
 const removalSchema = z.object({
   reason: z.string().trim().max(300).optional(),
 }).strict();
