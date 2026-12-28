@@ -1,6 +1,7 @@
 import cors from "cors";
 import express from "express";
 import helmet from "helmet";
+import { apiRateLimit, assistantRateLimit, authRateLimit } from "./shared/rate-limit.js";
 import { env } from "./config/env.js";
 import { authRouter } from "./modules/auth/auth.routes.js";
 import { categoriesRouter } from "./modules/categories/categories.routes.js";
@@ -25,6 +26,9 @@ class DisallowedOriginError extends Error {
 }
 
 app.disable("x-powered-by");
+if (process.env.NODE_ENV === "production") {
+  app.set("trust proxy", 1);
+}
 app.use(helmet());
 app.use(cors({
   origin(origin, callback) {
@@ -36,7 +40,10 @@ app.use(cors({
   },
   credentials: true,
 }));
+app.use("/api", apiRateLimit);
 app.use("/api/payments", paymentWebhookRouter);
+app.use("/api/auth", authRateLimit);
+app.use("/api/assistant", assistantRateLimit);
 app.use(express.json({ limit: "1mb" }));
 
 app.use("/api/health", healthRouter);
