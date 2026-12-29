@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   MAX_SELLER_DOCUMENT_BYTES,
+  cleanupIncompleteSellerDocumentUpload,
   sellerDocumentOwnedBy,
   sellerDocumentReviewAllowed,
   sellerDocumentUploadAllowed,
@@ -39,6 +40,15 @@ test("seller document encryption authenticates binary contents", () => {
   const changed = Buffer.from(encrypted);
   changed[changed.length - 1] ^= 1;
   assert.throws(() => decryptSensitiveBuffer(changed, key));
+});
+
+test("failed seller document uploads attempt both GridFS file and orphan chunk cleanup", async () => {
+  const cleanupCalls = [];
+  await cleanupIncompleteSellerDocumentUpload(
+    async () => { cleanupCalls.push("file"); throw new Error("file record did not exist"); },
+    async () => { cleanupCalls.push("chunks"); },
+  );
+  assert.deepEqual(cleanupCalls, ["file", "chunks"]);
 });
 
 test("document upload and review policies enforce owner roles and application state", () => {

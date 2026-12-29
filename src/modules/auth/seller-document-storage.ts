@@ -59,6 +59,22 @@ function documentBucket(database: Db): GridFSBucket {
   return new GridFSBucket(database, { bucketName: "privateSellerDocuments" });
 }
 
+export async function cleanupIncompleteSellerDocumentUpload(
+  deleteGridFile: () => Promise<void>,
+  deleteOrphanChunks: () => Promise<void>,
+): Promise<void> {
+  try {
+    await deleteGridFile();
+  } catch {
+    // A failed stream may not have created its GridFS files record yet.
+  }
+  try {
+    await deleteOrphanChunks();
+  } catch {
+    // Best effort cleanup; keep the original upload error for the caller.
+  }
+}
+
 export async function storeSellerDocument(
   ownerId: string,
   bytes: Buffer,
@@ -73,11 +89,20 @@ export async function storeSellerDocument(
   const upload = bucket.openUploadStream("seller-identity-document", {
     metadata: { ownerId, documentContentType: contentType, encrypted: true },
   });
-  await new Promise<void>((resolve, reject) => {
-    upload.once("error", reject);
-    upload.once("finish", resolve);
-    upload.end(encrypted);
-  });
+  try {
+    await new Promise<void>((resolve, reject) => {
+      upload.once("error", reject);
+      upload.once("finish", resolve);
+      upload.end(encrypted);
+    });
+  } catch (error) {
+    const fileId = upload.id as ObjectId;
+    await cleanupIncompleteSellerDocumentUpload(
+      () => documentBucket(database).delete(fileId),
+      async () => { await database.collection("privateSellerDocuments.chunks").deleteMany({ files_id: fileId }); },
+    );
+    throw error;
+  }
   return upload.id as ObjectId;
 }
 
