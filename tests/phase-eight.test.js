@@ -368,7 +368,10 @@ test("admin analytics and assistant endpoints are not accessible without authent
     fetch(`${baseUrl}/api/dashboard/admin`),
     fetch(`${baseUrl}/api/assistant`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost:3000",
+      },
       body: JSON.stringify({ message: "How do reviews work?" }),
     }),
   ]);
