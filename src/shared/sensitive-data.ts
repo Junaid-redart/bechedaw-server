@@ -3,6 +3,11 @@ import { createCipheriv, createDecipheriv, randomBytes } from "node:crypto";
 const KEY_BYTES = 32;
 const IV_BYTES = 12;
 
+export function requireSensitiveKey(encodedKey: string | undefined): string {
+  if (!encodedKey) throw new Error("Seller document encryption is not configured.");
+  return encodedKey;
+}
+
 function decodeKey(encodedKey: string): Buffer {
   const key = Buffer.from(encodedKey, "base64");
   if (key.byteLength !== KEY_BYTES || key.toString("base64") !== encodedKey) {

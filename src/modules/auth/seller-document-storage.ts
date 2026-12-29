@@ -1,7 +1,7 @@
 import { GridFSBucket, ObjectId, type Db } from "mongodb";
 import { getDatabase } from "../../config/database.js";
 import { env } from "../../config/env.js";
-import { decryptSensitiveBuffer, encryptSensitiveBuffer } from "../../shared/sensitive-data.js";
+import { decryptSensitiveBuffer, encryptSensitiveBuffer, requireSensitiveKey } from "../../shared/sensitive-data.js";
 import type { UserRole, SellerStatus } from "./auth.types.js";
 
 export const MAX_SELLER_DOCUMENT_BYTES = 5 * 1024 * 1024;
@@ -81,10 +81,8 @@ export async function storeSellerDocument(
   contentType: SellerDocumentMimeType,
   database = getDatabase(),
 ): Promise<ObjectId> {
-  if (!env.sellerDocumentEncryptionKey) {
-    throw new Error("Seller document encryption is not configured.");
-  }
-  const encrypted = encryptSensitiveBuffer(bytes, env.sellerDocumentEncryptionKey);
+  const encryptionKey = requireSensitiveKey(env.sellerDocumentEncryptionKey);
+  const encrypted = encryptSensitiveBuffer(bytes, encryptionKey);
   const bucket = documentBucket(database);
   const upload = bucket.openUploadStream("seller-identity-document", {
     metadata: { ownerId, documentContentType: contentType, encrypted: true },
@@ -130,9 +128,7 @@ export async function readSellerDocumentForAdmin(
   fileId: ObjectId,
   database = getDatabase(),
 ): Promise<{ bytes: Buffer; contentType: SellerDocumentMimeType } | null> {
-  if (!env.sellerDocumentEncryptionKey) {
-    throw new Error("Seller document encryption is not configured.");
-  }
+  const encryptionKey = requireSensitiveKey(env.sellerDocumentEncryptionKey);
   const bucket = documentBucket(database);
   const file = await bucket.find({ _id: fileId }).next();
   if (!file || !sellerDocumentOwnedBy(ownerId, file.metadata) || file.metadata?.encrypted !== true) return null;
@@ -148,7 +144,7 @@ export async function readSellerDocumentForAdmin(
     chunks.push(buffer);
   }
   try {
-    const bytes = decryptSensitiveBuffer(Buffer.concat(chunks), env.sellerDocumentEncryptionKey);
+    const bytes = decryptSensitiveBuffer(Buffer.concat(chunks), encryptionKey);
     const valid = validateSellerDocument(bytes, file.metadata.documentContentType);
     if (!valid.success) return null;
     return { bytes, contentType: valid.contentType };

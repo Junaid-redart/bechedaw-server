@@ -8,7 +8,7 @@ import {
   sellerDocumentUploadAllowed,
   validateSellerDocument,
 } from "../dist/modules/auth/seller-document-storage.js";
-import { decryptSensitiveBuffer, encryptSensitiveBuffer } from "../dist/shared/sensitive-data.js";
+import { decryptSensitiveBuffer, encryptSensitiveBuffer, requireSensitiveKey } from "../dist/shared/sensitive-data.js";
 
 const pdf = Buffer.from("%PDF-1.7\n1 0 obj\n<<>>\nendobj\n%%EOF\n", "ascii");
 const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10, 0xff, 0xd9]);
@@ -35,11 +35,27 @@ test("seller identity uploads accept only supported MIME types with matching fil
 
 test("seller document encryption authenticates binary contents", () => {
   const key = Buffer.alloc(32, 23).toString("base64");
+  const wrongKey = Buffer.alloc(32, 24).toString("base64");
   const encrypted = encryptSensitiveBuffer(pdf, key);
   assert.deepEqual(decryptSensitiveBuffer(encrypted, key), pdf);
+  assert.equal(encrypted.includes(pdf), false);
+  assert.notDeepEqual(encryptSensitiveBuffer(pdf, key), encrypted);
+  assert.throws(() => decryptSensitiveBuffer(encrypted, wrongKey));
   const changed = Buffer.from(encrypted);
   changed[changed.length - 1] ^= 1;
   assert.throws(() => decryptSensitiveBuffer(changed, key));
+});
+
+test("seller document encryption rejects invalid and missing keys without exposing key material", () => {
+  const invalidKey = "synthetic-invalid-key";
+  assert.throws(
+    () => encryptSensitiveBuffer(pdf, invalidKey),
+    (error) => error.message.includes("canonical base64") && !error.message.includes(invalidKey),
+  );
+  assert.throws(
+    () => requireSensitiveKey(undefined),
+    (error) => error.message === "Seller document encryption is not configured.",
+  );
 });
 
 test("failed seller document uploads attempt both GridFS file and orphan chunk cleanup", async () => {
