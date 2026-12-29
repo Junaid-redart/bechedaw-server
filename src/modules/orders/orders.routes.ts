@@ -12,6 +12,7 @@ import {
   transitionOrderStatus,
 } from "./order.service.js";
 import { canAccessOrder, type OrderAction, type OrderActor } from "./order-workflow.js";
+import { buildOrderListFilter, getOrderListPagination, orderListQuerySchema } from "./order-list-query.js";
 import type { OrderRecord } from "./order.types.js";
 import { ensureReviewIndexes } from "../reviews/review.indexes.js";
 import type { ReviewRecord } from "../reviews/review.types.js";
@@ -101,14 +102,27 @@ ordersRouter.get("/mine", requireAuthentication, requireBuyerAccess, async (requ
     response.status(401).json({ error: "UNAUTHORIZED", message: "A valid buyer session is required." });
     return;
   }
+  const parsedQuery = orderListQuerySchema.safeParse(request.query);
+  if (!parsedQuery.success) {
+    response.status(400).json({
+      error: "VALIDATION_ERROR",
+      message: "Order page or filters are invalid.",
+      issues: parsedQuery.error.issues.map(({ path, message }) => ({ path, message })),
+    });
+    return;
+  }
   try {
     await ensureOrderIndexes();
     await ensureReviewIndexes();
     const database = getDatabase();
-    const records = await getDatabase().collection<OrderRecord>("orders")
-      .find({ buyerId: user.id })
+    const collection = database.collection<OrderRecord>("orders");
+    const filter = buildOrderListFilter(user.id, "buyer", parsedQuery.data);
+    const total = await collection.countDocuments(filter);
+    const pagination = getOrderListPagination(total, parsedQuery.data.page, parsedQuery.data.limit);
+    const records = await collection.find(filter)
       .sort({ createdAt: -1 })
-      .limit(100)
+      .skip((pagination.page - 1) * pagination.limit)
+      .limit(pagination.limit)
       .toArray();
     const reviewedOrderIds = new Set((await database.collection<ReviewRecord>("reviews")
       .find({ buyerId: user.id })
@@ -118,7 +132,7 @@ ordersRouter.get("/mine", requireAuthentication, requireBuyerAccess, async (requ
       ...order,
       reviewSubmitted: reviewedOrderIds.has(order.id),
     }));
-    response.json({ items });
+    response.json({ items, pagination });
   } catch (error) {
     next(error);
   }
@@ -130,14 +144,27 @@ ordersRouter.get("/sales", requireAuthentication, requireRoles("seller"), async 
     response.status(401).json({ error: "UNAUTHORIZED", message: "A valid seller session is required." });
     return;
   }
+  const parsedQuery = orderListQuerySchema.safeParse(request.query);
+  if (!parsedQuery.success) {
+    response.status(400).json({
+      error: "VALIDATION_ERROR",
+      message: "Order page or filters are invalid.",
+      issues: parsedQuery.error.issues.map(({ path, message }) => ({ path, message })),
+    });
+    return;
+  }
   try {
     await ensureOrderIndexes();
-    const records = await getDatabase().collection<OrderRecord>("orders")
-      .find({ sellerId: user.id })
+    const collection = getDatabase().collection<OrderRecord>("orders");
+    const filter = buildOrderListFilter(user.id, "seller", parsedQuery.data);
+    const total = await collection.countDocuments(filter);
+    const pagination = getOrderListPagination(total, parsedQuery.data.page, parsedQuery.data.limit);
+    const records = await collection.find(filter)
       .sort({ createdAt: -1 })
-      .limit(100)
+      .skip((pagination.page - 1) * pagination.limit)
+      .limit(pagination.limit)
       .toArray();
-    response.json({ items: await presentOrders(records, true) });
+    response.json({ items: await presentOrders(records, true), pagination });
   } catch (error) {
     next(error);
   }
