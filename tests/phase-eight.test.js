@@ -3,6 +3,7 @@ import { once } from "node:events";
 import { ObjectId } from "mongodb";
 import { test } from "node:test";
 import { app } from "../dist/app.js";
+import { assistantRequestSchema } from "../dist/modules/assistant/assistant.routes.js";
 import {
   answerMarketplaceQuestion,
   assistantListingSearchFilter,
@@ -82,6 +83,14 @@ test("assistant recognizes natural-language product requests and separates FAQs"
   assert.equal(cameraFilter.condition, "refurbished");
   assert.deepEqual(cameraFilter.$or.map((clause) => Object.values(clause)[0].source), ["camera", "camera"]);
   assert.equal(assistantListingSearchFilter("How do reviews work?"), null);
+});
+
+test("assistant request validation accepts bounded messages and rejects empty or malformed history", () => {
+  assert.equal(assistantRequestSchema.safeParse({ message: "How do reviews work?" }).success, true);
+  assert.equal(assistantRequestSchema.safeParse({ message: " " }).success, false);
+  assert.equal(assistantRequestSchema.safeParse({ message: "A" }).success, false);
+  assert.equal(assistantRequestSchema.safeParse({ message: "How do reviews work?", history: [{ role: "system", content: "no" }] }).success, false);
+  assert.equal(assistantRequestSchema.safeParse({ message: "How do reviews work?", unexpected: true }).success, false);
 });
 
 test("eligible listing lookup filters availability and returns only canonical safe fields", async () => {
@@ -377,4 +386,58 @@ test("admin analytics and assistant endpoints are not accessible without authent
   ]);
   assert.equal(analytics.status, 401);
   assert.equal(assistant.status, 401);
+});
+
+test("malformed assistant JSON is a safe 400 and diagnostics omit its private body", async (t) => {
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  }));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const originalConsoleError = console.error;
+  const diagnosticLines = [];
+  console.error = (line) => diagnosticLines.push(String(line));
+  try {
+    const response = await fetch(`http://127.0.0.1:${address.port}/api/assistant`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/json",
+        origin: "http://localhost:3000",
+      },
+      body: '{"message":"PRIVATE_ASSISTANT_BODY_MARKER",',
+    });
+    assert.equal(response.status, 400);
+    assert.equal((await response.json()).error, "INVALID_JSON");
+    assert.equal(diagnosticLines.length, 1);
+    const diagnostic = JSON.parse(diagnosticLines[0]);
+    assert.equal(diagnostic.route, "/api/assistant");
+    assert.equal(diagnostic.errorName, "SyntaxError");
+    assert.match(diagnostic.message, /Malformed JSON/);
+    assert.ok(diagnostic.stackLocation);
+    assert.equal(diagnosticLines[0].includes("PRIVATE_ASSISTANT_BODY_MARKER"), false);
+  } finally {
+    console.error = originalConsoleError;
+  }
+});
+
+test("valid JSON assistant requests from an allowed origin reach authentication", async (t) => {
+  const server = app.listen(0, "127.0.0.1");
+  await once(server, "listening");
+  t.after(() => new Promise((resolve, reject) => {
+    server.close((error) => error ? reject(error) : resolve());
+  }));
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const response = await fetch(`http://127.0.0.1:${address.port}/api/assistant`, {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      origin: "http://localhost:3000",
+    },
+    body: JSON.stringify({ message: "How do reviews work?", history: [] }),
+  });
+  assert.equal(response.status, 401);
+  assert.equal(response.headers.get("access-control-allow-origin"), "http://localhost:3000");
 });

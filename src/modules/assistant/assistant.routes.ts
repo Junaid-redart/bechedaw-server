@@ -5,7 +5,7 @@ import { answerMarketplaceQuestion, AssistantServiceError } from "./assistant.se
 
 export const assistantRouter = Router();
 
-const assistantRequestSchema = z.object({
+export const assistantRequestSchema = z.object({
   message: z.string().trim().min(2).max(500),
   history: z.array(z.object({
     role: z.enum(["user", "assistant"]),

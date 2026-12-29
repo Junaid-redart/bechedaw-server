@@ -49,6 +49,22 @@ const assistantInstructions = [
   "Return exactly the JSON fields listingIds and categoryIds. Return empty arrays when no supplied record is suitable.",
 ].join(" ");
 
+function assistantStackLocation(error: unknown): string {
+  if (!(error instanceof Error) || !error.stack) return "unavailable";
+  const frame = error.stack.split("\n").slice(1).find((line) => line.trim().startsWith("at "))?.trim();
+  const location = frame?.match(/(?:\(|at )((?:file:\/\/)?[^()\s]+:\d+:\d+)\)?$/)?.[1];
+  return location ?? "runtime parser";
+}
+
+function logAssistantError(errorName: string, message: string, error?: unknown): void {
+  console.error(JSON.stringify({
+    route: "/api/assistant",
+    errorName,
+    message,
+    stackLocation: assistantStackLocation(error),
+  }));
+}
+
 export class AssistantServiceError extends Error {
   constructor(
     readonly code: "ASSISTANT_NOT_CONFIGURED" | "ASSISTANT_RESPONSE_INVALID" | "ASSISTANT_PROVIDER_FAILED",
@@ -143,7 +159,8 @@ export function parseAssistantModelOutput(
   let decoded: unknown;
   try {
     decoded = JSON.parse(output ?? "");
-  } catch {
+  } catch (error) {
+    logAssistantError(error instanceof Error ? error.name : "UnknownError", "Gemini returned malformed JSON.", error);
     throw new AssistantServiceError(
       "ASSISTANT_RESPONSE_INVALID",
       "The assistant returned an unreadable response. Please try again.",
@@ -152,6 +169,7 @@ export function parseAssistantModelOutput(
   }
   const parsed = assistantResponseSchema.safeParse(decoded);
   if (!parsed.success) {
+    logAssistantError("ZodError", "Gemini returned invalid structured data.");
     throw new AssistantServiceError(
       "ASSISTANT_RESPONSE_INVALID",
       "The assistant returned an invalid response. Please try again.",
@@ -169,6 +187,7 @@ export function parseAssistantModelOutput(
     || new Set(parsed.data.listingIds.map((id) => id.toLowerCase())).size !== parsed.data.listingIds.length
     || new Set(parsed.data.categoryIds.map((id) => id.toLowerCase())).size !== parsed.data.categoryIds.length
   ) {
+    logAssistantError("AssistantReferenceError", "Gemini returned an unknown marketplace reference.");
     throw new AssistantServiceError(
       "ASSISTANT_RESPONSE_INVALID",
       "The assistant returned an unverified marketplace reference. Please try again.",
@@ -338,7 +357,7 @@ export async function answerMarketplaceQuestion(
     }
   } catch (error) {
     const errorName = error instanceof Error ? error.name : "UnknownError";
-    console.error(`Gemini assistant request failed (${errorName}).`);
+    logAssistantError(errorName, "Gemini generation failed.", error);
     throw new AssistantServiceError(
       "ASSISTANT_PROVIDER_FAILED",
       "The assistant could not respond right now. Please try again shortly.",
