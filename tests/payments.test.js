@@ -318,16 +318,20 @@ test("payments endpoints reject unauthenticated history and admin requests", asy
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const baseUrl = `http://127.0.0.1:${address.port}`;
-  const [buyerHistory, adminTransactions, checkout] = await Promise.all([
+  const [buyerHistory, adminTransactions, adminTransactionDetails, checkout] = await Promise.all([
     fetch(`${baseUrl}/api/payments/mine`),
     fetch(`${baseUrl}/api/payments/admin`),
+    fetch(`${baseUrl}/api/payments/admin/${new ObjectId().toHexString()}`),
     fetch(`${baseUrl}/api/payments/checkout-session`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ orderId: new ObjectId().toHexString() }),
     }),
   ]);
-  assert.deepEqual([buyerHistory.status, adminTransactions.status, checkout.status], [401, 401, 401]);
+  assert.deepEqual(
+    [buyerHistory.status, adminTransactions.status, adminTransactionDetails.status, checkout.status],
+    [401, 401, 401, 401],
+  );
 });
 
 test("Stripe webhook route receives the raw body and rejects an invalid signature", async (t) => {
