@@ -5,6 +5,7 @@ import { getDatabase } from "../../config/database.js";
 import { env } from "../../config/env.js";
 import { requireAuthentication, requireBuyerAccess, requireRoles } from "../auth/auth.middleware.js";
 import { presentPayments } from "./payment-presenters.js";
+import { parseAdminPaymentQuery } from "./admin-payment-query.js";
 import {
   cancelCheckoutSession,
   constructStripeWebhookEvent,
@@ -26,8 +27,6 @@ const checkoutSchema = z.object({
 const cancelSchema = z.object({
   sessionId: z.string().regex(/^cs_(?:test_)?[A-Za-z0-9]+$/, "Choose a valid Stripe checkout session."),
 }).strict();
-const paymentStatuses = ["pending", "paid", "failed", "cancelled", "refunded"] as const;
-
 function isValidId(value: unknown): value is string {
   return typeof value === "string" && objectIdPattern.test(value);
 }
@@ -196,29 +195,40 @@ paymentsRouter.get("/sales", requireAuthentication, requireRoles("seller"), asyn
 });
 
 paymentsRouter.get("/admin", requireAuthentication, requireRoles("admin"), async (request, response, next) => {
-  const parsedStatus = z.enum(paymentStatuses).optional().safeParse(request.query.status);
-  if (!parsedStatus.success) {
-    response.status(400).json({ error: "VALIDATION_ERROR", message: "The payment status filter is invalid." });
+  const parsed = parseAdminPaymentQuery(request.query);
+  if (!parsed.success) {
+    response.status(400).json({
+      error: "VALIDATION_ERROR",
+      message: "The transaction filters or pagination are invalid.",
+      issues: parsed.issues,
+    });
     return;
   }
-  const rawSearch = request.query.search;
-  if (rawSearch !== undefined && (typeof rawSearch !== "string" || rawSearch.length > 100)) {
-    response.status(400).json({ error: "VALIDATION_ERROR", message: "The transaction search is invalid." });
-    return;
+  try {
+    await ensurePaymentIndexes();
+    const collection = getDatabase().collection<PaymentRecord>("payments");
+    const total = await collection.countDocuments(parsed.data.filter);
+    const totalPages = Math.max(1, Math.ceil(total / parsed.data.limit));
+    const page = Math.min(parsed.data.page, totalPages);
+    const records = await collection.find(parsed.data.filter)
+      .sort({ createdAt: -1 })
+      .skip((page - 1) * parsed.data.limit)
+      .limit(parsed.data.limit)
+      .toArray();
+    response.json({
+      items: await presentPayments(records),
+      pagination: {
+        page,
+        limit: parsed.data.limit,
+        total,
+        totalPages,
+        hasPreviousPage: page > 1,
+        hasNextPage: page < totalPages,
+      },
+    });
+  } catch (error) {
+    next(error);
   }
-  const search = typeof rawSearch === "string" ? rawSearch.trim() : "";
-  const filter = {
-    ...(parsedStatus.data ? { status: parsedStatus.data } : {}),
-    ...(search
-      ? {
-          $or: [
-            { transactionId: { $regex: search.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" } },
-            ...(objectIdPattern.test(search) ? [{ orderId: new ObjectId(search) }] : []),
-          ],
-        }
-      : {}),
-  };
-  await loadPayments(filter, response, next);
 });
 
 paymentsRouter.get(
