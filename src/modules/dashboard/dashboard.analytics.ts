@@ -23,6 +23,13 @@ export function dashboardMonthRange(now: Date): { start: Date; end: Date } {
   };
 }
 
+export function sellerOverviewCounts(approvedSellerAccounts: number, pendingSellerApplications: number) {
+  return {
+    totalSellers: approvedSellerAccounts + pendingSellerApplications,
+    pendingSellerApplications,
+  };
+}
+
 export function fillDashboardMonths(
   rows: MonthlyDashboardRow[],
   now: Date,
@@ -231,8 +238,7 @@ export async function getAdminDashboardAnalyticsFromDatabase(database: Db, now: 
   return {
     overview: {
       totalUsers,
-      totalSellers: totalApprovedSellers + pendingSellerApplications,
-      pendingSellerApplications,
+      ...sellerOverviewCounts(totalApprovedSellers, pendingSellerApplications),
       totalListings: listingRows.reduce((total, row) => total + row.count, 0),
       activeListings: (listingCounts.get("approved") ?? 0) + (listingCounts.get("active") ?? 0),
       pendingListings: listingCounts.get("pending") ?? 0,
