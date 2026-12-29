@@ -6,7 +6,9 @@ import { app } from "../dist/app.js";
 import { insertReviewOnce } from "../dist/modules/reviews/review.service.js";
 import {
   assertReviewEligible,
+  buildSellerRatingPipeline,
   isDuplicateReviewError,
+  presentSellerRating,
   reviewSubmissionSchema,
 } from "../dist/modules/reviews/review.workflow.js";
 
@@ -18,6 +20,20 @@ const order = (overrides = {}) => ({
   sellerId,
   status: "delivered",
   ...overrides,
+});
+
+test("seller rating aggregation includes visible reviews for delivered orders only", () => {
+  const pipeline = buildSellerRatingPipeline(sellerId);
+  assert.deepEqual(pipeline[0].$match, { sellerId, removedAt: { $exists: false } });
+  assert.equal(pipeline[1].$lookup.from, "orders");
+  assert.deepEqual(pipeline[3].$match, { "order.status": "delivered" });
+  assert.deepEqual(pipeline[4].$group, {
+    _id: "$sellerId",
+    averageRating: { $avg: "$rating" },
+    reviewCount: { $sum: 1 },
+  });
+  assert.deepEqual(presentSellerRating({ averageRating: 4.26, reviewCount: 7 }), { rating: 4.3, reviewCount: 7 });
+  assert.deepEqual(presentSellerRating(null), { rating: null, reviewCount: 0 });
 });
 
 test("review eligibility requires a delivered order owned by the reviewer", () => {
@@ -93,11 +109,12 @@ test("review submission, moderation, and order history endpoints require authent
     fetch(`${base}/api/reviews/orders/${new ObjectId()}`),
     fetch(`${base}/api/reviews/admin`),
     fetch(`${base}/api/reviews/admin/${new ObjectId()}`, { method: "DELETE" }),
+    fetch(`${base}/api/reviews/sellers/not-an-id/summary`),
     fetch(`${base}/api/reviews`, {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ orderId: new ObjectId().toHexString(), rating: 5, comment: "Useful review." }),
     }),
   ]);
-  assert.deepEqual(responses.map((response) => response.status), Array(responses.length).fill(401));
+  assert.deepEqual(responses.map((response) => response.status), [401, 401, 401, 401, 400, 401]);
 });

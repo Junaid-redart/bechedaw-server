@@ -9,7 +9,9 @@ import { presentReviews } from "./review.presenters.js";
 import type { ReviewRecord } from "./review.types.js";
 import {
   assertReviewEligible,
+  buildSellerRatingPipeline,
   escapeReviewSearch,
+  presentSellerRating,
   ReviewEligibilityError,
   reviewListQuerySchema,
   reviewSubmissionSchema,
@@ -93,6 +95,22 @@ const removalSchema = z.object({
 function isValidId(value: unknown): value is string {
   return typeof value === "string" && /^[\da-f]{24}$/i.test(value);
 }
+
+reviewsRouter.get("/sellers/:sellerId/summary", async (request, response, next) => {
+  const { sellerId } = request.params;
+  if (!isValidId(sellerId)) {
+    response.status(400).json({ error: "VALIDATION_ERROR", message: "The seller ID is invalid." });
+    return;
+  }
+  try {
+    const [aggregate] = await getDatabase().collection<ReviewRecord>("reviews")
+      .aggregate<{ averageRating: number; reviewCount: number }>(buildSellerRatingPipeline(sellerId))
+      .toArray();
+    response.json(presentSellerRating(aggregate ?? null));
+  } catch (error) {
+    next(error);
+  }
+});
 
 function validationError(response: Response, error: z.ZodError, message: string): void {
   response.status(400).json({

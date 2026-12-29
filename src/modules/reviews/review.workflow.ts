@@ -66,3 +66,27 @@ export function isDuplicateReviewError(error: unknown): boolean {
 export function escapeReviewSearch(value: string): string {
   return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
+
+export function buildSellerRatingPipeline(sellerId: string) {
+  return [
+    { $match: { sellerId, removedAt: { $exists: false } } },
+    {
+      $lookup: {
+        from: "orders",
+        localField: "orderId",
+        foreignField: "_id",
+        as: "order",
+      },
+    },
+    { $unwind: "$order" },
+    { $match: { "order.status": "delivered" } },
+    { $group: { _id: "$sellerId", averageRating: { $avg: "$rating" }, reviewCount: { $sum: 1 } } },
+  ];
+}
+
+export function presentSellerRating(aggregate: { averageRating?: number; reviewCount?: number } | null) {
+  return {
+    rating: aggregate?.averageRating === undefined ? null : Math.round(aggregate.averageRating * 10) / 10,
+    reviewCount: aggregate?.reviewCount ?? 0,
+  };
+}
