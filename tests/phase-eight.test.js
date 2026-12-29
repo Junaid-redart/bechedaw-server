@@ -85,6 +85,28 @@ test("assistant recognizes natural-language product requests and separates FAQs"
   assert.equal(assistantListingSearchFilter("How do reviews work?"), null);
 });
 
+test("assistant extracts product, budget, location, and condition from natural phrasing", () => {
+  const phone = assistantListingSearchFilter("I need an iPhone under 30000 taka in Dhaka.");
+  assert.equal(detectAssistantIntent("I need an iPhone under 30000 taka in Dhaka."), "listing");
+  assert.equal(phone.location.source, "dhaka");
+  assert.deepEqual(phone.price, { $lte: 30_000 });
+  assert.ok(phone.$or.some((clause) => clause.title?.source === "iphone"));
+  assert.equal(phone.$or.some((clause) => clause.title?.source === "dhaka"), false);
+
+  const furniture = assistantListingSearchFilter("Show me affordable furniture");
+  assert.ok(furniture.$or.some((clause) => clause.title?.source === "furniture"));
+
+  const laptop = assistantListingSearchFilter("Find a laptop in good condition");
+  assert.equal(laptop.condition, "used");
+  assert.ok(laptop.$or.some((clause) => clause.title?.source === "laptop"));
+  assert.equal(laptop.location, undefined);
+
+  const bicycle = assistantListingSearchFilter("Where can I get a bicycle around Chattogram?");
+  assert.equal(detectAssistantIntent("Where can I get a bicycle around Chattogram?"), "listing");
+  assert.equal(bicycle.location.source, "chattogram");
+  assert.ok(bicycle.$or.some((clause) => clause.title?.source === "bicycle"));
+});
+
 test("assistant request validation accepts bounded messages and rejects empty or malformed history", () => {
   assert.equal(assistantRequestSchema.safeParse({ message: "How do reviews work?" }).success, true);
   assert.equal(assistantRequestSchema.safeParse({ message: " " }).success, false);

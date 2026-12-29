@@ -81,9 +81,8 @@ function escapeRegex(value: string): string {
 }
 
 const ignoredSearchTerms = new Set([
-  "about", "affordable", "and", "any", "available", "best", "below", "bdt", "budget", "buy", "buying", "can", "cheap",
-  "do", "for", "find", "from", "got", "have", "help", "i", "item", "items", "less", "listing", "listings", "looking", "max", "maximum", "me", "need", "please", "product", "products",
-  "price", "recommend", "search", "show", "some", "suggest", "taka", "than", "the", "this", "tk", "under", "up", "want", "what", "with", "you",
+  "about", "affordable", "and", "any", "around", "available", "best", "below", "bdt", "budget", "buy", "buying", "can", "cheap",
+  "condition", "do", "excellent", "for", "find", "from", "good", "got", "have", "help", "i", "in", "item", "items", "less", "listing", "listings", "located", "looking", "max", "maximum", "me", "near", "need", "owned", "please", "pre", "price", "product", "products", "recommend", "search", "second", "show", "some", "suggest", "taka", "than", "the", "this", "tk", "under", "up", "used", "want", "what", "within", "with", "you",
 ]);
 
 export function detectAssistantIntent(message: string): AssistantIntent {
@@ -105,10 +104,10 @@ export function detectAssistantIntent(message: string): AssistantIntent {
     return "reviews";
   }
   if (/\b(condition|pricing|price|prices|how much does|how much is)\b/.test(normalized)
-    && !/\b(?:i need|i want|looking for|do you have|recommend|find me)\b/.test(normalized)) {
+    && !/\b(?:i need|i want|looking for|shopping for|i am after|i'm after|do you have|recommend|find me|find|search|show|buy|can i find)\b/.test(normalized)) {
     return "condition-pricing";
   }
-  if (/\b(?:i need|i want|i'd like|i would like|i am looking for|i'm looking for|looking for|do you have|have you got|can i get|can you find|find|search|buy|find me|show me|show (?:some )?listings?|recommend|suggest|any\s+\w+)\b/.test(normalized)) {
+  if (/\b(?:i need|i want|i'd like|i would like|i am looking for|i'm looking for|looking for|i am shopping for|i'm shopping for|i am after|i'm after|i could use|hoping to find|looking to buy|do you have|does bechedaw have|have you got|can i get|can i find|can you find|where can i (?:find|get|buy)|is there (?:a|an|any)|are there (?:any|some)|what(?:'s| is) available|find|search|buy|find me|show me|show (?:some )?listings?|recommend|suggest|any\s+\w+)\b/.test(normalized)) {
     return "listing";
   }
   if (/\b(?:sell|seller|payment|checkout|buy|order|review|condition|price|pricing)\b/.test(normalized)) {
@@ -124,17 +123,36 @@ export function detectAssistantIntent(message: string): AssistantIntent {
 export function assistantListingSearchFilter(message: string): Record<string, unknown> | null {
   if (detectAssistantIntent(message) !== "listing") return null;
 
-  const condition = message.match(/\b(like[ -]new|new|used|refurbished)\b/i)?.[0].toLowerCase().replace(" ", "-");
+  const conditionPhrase = message.match(/\b(like[ -]new|brand new|second[ -]hand|pre[ -]owned|good condition|excellent condition|new|used|refurbished)\b/i)?.[0].toLowerCase();
+  const condition = conditionPhrase
+    ? /^brand new$/.test(conditionPhrase)
+      ? "new"
+      : /^(?:like[ -]new|excellent condition)$/.test(conditionPhrase)
+      ? "like-new"
+      : /^(?:second[ -]hand|pre[ -]owned|good condition)$/.test(conditionPhrase)
+        ? "used"
+        : conditionPhrase.replace(" ", "-")
+    : undefined;
+  const locationMatch = message.match(/\b(?:located\s+in|around|near|in)\s+([\p{L}][\p{L}\s-]{0,40}?)(?=\s+(?:under|below|less than|up to|maximum|max|within|with|condition|and|for)\b|[,.!?;]|$)/iu);
+  const locationCandidate = locationMatch?.[1].trim();
+  const location = locationCandidate
+    && !/^(?:good condition|excellent condition|like[ -]new)$/i.test(locationCandidate)
+    && !conditionPhrase?.startsWith(locationCandidate.toLowerCase())
+    ? locationCandidate.toLowerCase()
+    : undefined;
+  const searchText = message
+    .replace(locationMatch?.[0] ?? "", " ")
+    .replace(conditionPhrase ?? "", " ");
   const terms = [...new Set(
-    message.toLowerCase()
+    searchText.toLowerCase()
       .split(/[^\p{L}\p{N}]+/u)
       .filter((term) => term.length >= 3
         && !/^\d+$/.test(term)
         && !ignoredSearchTerms.has(term)
-        && !["like", "new", "used", "refurbished"].includes(term)),
+        && !["like", "new", "refurbished"].includes(term)),
   )].slice(0, 5);
   const budget = message.match(/\b(?:under|below|less than|up to|maximum|max)\s*(?:bdt|taka|tk|৳)?\s*([\d,]+(?:\.\d{1,2})?)/i);
-  if (terms.length === 0 && !condition && !budget) return null;
+  if (terms.length === 0 && !condition && !budget && !location) return null;
 
   const filter: Record<string, unknown> = { status: "approved", deletedAt: { $exists: false } };
   if (terms.length > 0) {
@@ -144,6 +162,7 @@ export function assistantListingSearchFilter(message: string): Record<string, un
     });
   }
   if (condition) filter.condition = condition;
+  if (location) filter.location = new RegExp(escapeRegex(location), "i");
   if (budget) {
     const maximum = Number(budget[1].replaceAll(",", ""));
     if (Number.isFinite(maximum) && maximum >= 0) filter.price = { $lte: maximum };
