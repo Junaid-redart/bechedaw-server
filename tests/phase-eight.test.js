@@ -107,6 +107,21 @@ test("assistant extracts product, budget, location, and condition from natural p
   assert.ok(bicycle.$or.some((clause) => clause.title?.source === "bicycle"));
 });
 
+test("assistant ignores marketplace context as a location while preserving geographic extraction", () => {
+  for (const request of [
+    "Show me all available products in my marketplace.",
+    "Show me all available products from my marketplace.",
+    "Show me all available products in the marketplace.",
+    "Show me all available products from the marketplace.",
+  ]) {
+    assert.equal(assistantListingSearchFilter(request).location, undefined, request);
+  }
+
+  assert.equal(assistantListingSearchFilter("Find products in Dhaka").location.source, "dhaka");
+  assert.equal(assistantListingSearchFilter("Show me sellers near Mirpur").location.source, "mirpur");
+  assert.equal(assistantListingSearchFilter("Show me available items in Chattogram").location.source, "chattogram");
+});
+
 test("assistant request validation accepts bounded messages and rejects empty or malformed history", () => {
   assert.equal(assistantRequestSchema.safeParse({ message: "How do reviews work?" }).success, true);
   assert.equal(assistantRequestSchema.safeParse({ message: " " }).success, false);
@@ -268,6 +283,105 @@ test("assistant retrieves marketplace products by keyword and budget, then falls
   assert.deepEqual(listingQueries[4].price, { $lte: 20_000 });
   assert.equal(listingQueries[4].status, "approved");
   assert.deepEqual(listingQueries[4].deletedAt, { $exists: false });
+});
+
+test("production-style marketplace request falls back to eligible listings and sends them to Gemini", async () => {
+  const categoryId = new ObjectId();
+  const sellerObjectId = new ObjectId();
+  const sellerId = String(sellerObjectId);
+  const listingRecords = [
+    { _id: new ObjectId(), categoryId, title: "Basmati rice", description: "Premium rice", price: 2_400, condition: "new", location: "Dhaka", sellerId, status: "approved", createdAt: now },
+    { _id: new ObjectId(), categoryId, title: "LED fog lights", description: "Motorcycle accessory", price: 3_500, condition: "new", location: "Dhaka", sellerId, status: "approved", createdAt: now },
+    { _id: new ObjectId(), categoryId, title: "Guppy fish pair", description: "Healthy aquarium fish", price: 500, condition: "new", location: "Dhaka", sellerId, status: "approved", createdAt: now },
+  ];
+  const listingQueries = [];
+  const database = {
+    collection(name) {
+      if (name === "listings") return {
+        find(filter) {
+          listingQueries.push(filter);
+          return {
+            sort() { return this; },
+            limit() { return this; },
+            async toArray() {
+              return listingRecords.filter((listing) => {
+                if (filter.status && listing.status !== filter.status) return false;
+                if (filter.deletedAt?.$exists === false && listing.deletedAt !== undefined) return false;
+                if (filter.location && !filter.location.test(listing.location)) return false;
+                if (filter.$or && !filter.$or.some((condition) => {
+                  const [field, expression] = Object.entries(condition)[0];
+                  return expression.test(listing[field]);
+                })) return false;
+                return true;
+              });
+            },
+          };
+        },
+      };
+      if (name === "categories") return {
+        find() { return { project() { return this; }, async toArray() { return [{ _id: categoryId, name: "Demo category" }]; } }; },
+      };
+      if (name === "users") return {
+        find() { return { project() { return this; }, async toArray() { return [{ _id: sellerObjectId, name: "Demo seller", businessName: "Demo shop" }]; } }; },
+      };
+      throw new Error(`Unexpected collection: ${name}`);
+    },
+  };
+  const diagnosticLines = [];
+  const originalInfo = console.info;
+  console.info = (line) => diagnosticLines.push(JSON.parse(line));
+  try {
+    const request = "Show me all available products in my marketplace.";
+    const filter = assistantListingSearchFilter(request);
+    assert.equal(filter.status, "approved");
+    assert.deepEqual(filter.deletedAt, { $exists: false });
+    assert.deepEqual(filter.$or.map((clause) => Object.values(clause)[0].source), ["all", "all"]);
+    assert.equal(filter.location, undefined);
+
+    let promptReceived = "";
+    let providerCalled = false;
+    const response = await answerMarketplaceQuestion(request, [], {
+      apiKey: "test-only",
+      findListings: (message) => findEligibleListings(message, database, "test-request"),
+      generateModelOutput: async (prompt) => {
+        providerCalled = true;
+        promptReceived = prompt;
+        const candidates = JSON.parse(prompt.split("Eligible public listings:\n")[1].split("\n\n")[0]);
+        return JSON.stringify({ listingIds: candidates.map((candidate) => candidate.id), categoryIds: [] });
+      },
+    }, "test-request");
+
+    assert.equal(listingQueries.length, 2);
+    assert.ok(listingQueries[0].$or);
+    assert.equal(listingQueries[1].$or, undefined);
+    assert.equal(listingQueries[0].location, undefined);
+    assert.equal(listingQueries[1].location, undefined);
+    assert.equal(response.recommendations.length, 3);
+    assert.equal(providerCalled, true);
+    assert.match(promptReceived, /Basmati rice/);
+    assert.match(promptReceived, /LED fog lights/);
+    assert.match(promptReceived, /Guppy fish pair/);
+    assert.deepEqual(diagnosticLines.map(({ stage, queryType }) => [stage, queryType]), [
+      ["candidate_query", "exact"],
+      ["candidate_query", "fallback"],
+      ["candidates_sent_to_gemini", undefined],
+      ["model_selection", undefined],
+      ["listings_returned", undefined],
+    ]);
+    assert.equal(diagnosticLines[0].listingCount, 0);
+    assert.equal(diagnosticLines[0].hasLocationFilter, false);
+    assert.equal(diagnosticLines[1].listingCount, 3);
+    assert.equal(diagnosticLines[1].hasKeywordFilter, false);
+    assert.equal(diagnosticLines[1].hasLocationFilter, false);
+    assert.equal(diagnosticLines[2].candidateCount, 3);
+    assert.equal(diagnosticLines[3].selectedListingCount, 3);
+    assert.equal(diagnosticLines[4].returnedCount, 3);
+    assert.equal(JSON.stringify(diagnosticLines).includes(request), false);
+    assert.equal(JSON.stringify(diagnosticLines).includes(sellerId), false);
+    assert.equal(JSON.stringify(diagnosticLines).includes(listingRecords[0]._id.toString()), false);
+  } finally {
+    console.info = originalInfo;
+  }
 });
 
 test("empty eligible listing matches return a safe empty response without calling Gemini", async () => {

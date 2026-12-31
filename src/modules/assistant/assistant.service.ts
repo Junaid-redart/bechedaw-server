@@ -27,6 +27,26 @@ export interface AssistantCategoryCandidate {
   name: string;
 }
 
+type AssistantDiagnosticStage =
+  | "request_received"
+  | "candidate_query"
+  | "candidates_sent_to_gemini"
+  | "model_selection"
+  | "listings_returned";
+
+function logAssistantDiagnostic(
+  requestId: string | undefined,
+  stage: AssistantDiagnosticStage,
+  fields: Record<string, string | number | boolean>,
+): void {
+  console.info(JSON.stringify({
+    route: "/api/assistant",
+    requestId: requestId ?? "unavailable",
+    stage,
+    ...fields,
+  }));
+}
+
 export type AssistantIntent =
   | "listing"
   | "category"
@@ -134,7 +154,7 @@ export function assistantListingSearchFilter(message: string): Record<string, un
         ? "used"
         : conditionPhrase.replace(" ", "-")
     : undefined;
-  const locationMatch = message.match(/\b(?:located\s+in|around|near|in)\s+([\p{L}][\p{L}\s-]{0,40}?)(?=\s+(?:under|below|less than|up to|maximum|max|within|with|condition|and|for)\b|[,.!?;]|$)/iu);
+  const locationMatch = message.match(/\b(?:located\s+in|around|near|in)\s+(?!(?:my|the)\s+marketplace\b)([\p{L}][\p{L}\s-]{0,40}?)(?=\s+(?:under|below|less than|up to|maximum|max|within|with|condition|and|for)\b|[,.!?;]|$)/iu);
   const locationCandidate = locationMatch?.[1].trim();
   const location = locationCandidate
     && !/^(?:good condition|excellent condition|like[ -]new)$/i.test(locationCandidate)
@@ -142,6 +162,7 @@ export function assistantListingSearchFilter(message: string): Record<string, un
     ? locationCandidate.toLowerCase()
     : undefined;
   const searchText = message
+    .replace(/\b(?:in|from)\s+(?:my|the)\s+marketplace\b/giu, " ")
     .replace(locationMatch?.[0] ?? "", " ")
     .replace(conditionPhrase ?? "", " ");
   const terms = [...new Set(
@@ -219,17 +240,38 @@ export function parseAssistantModelOutput(
   };
 }
 
-export async function findEligibleListings(message: string, database: Db = getDatabase()): Promise<AssistantCandidate[]> {
+export async function findEligibleListings(
+  message: string,
+  database: Db = getDatabase(),
+  requestId?: string,
+): Promise<AssistantCandidate[]> {
   const filter = assistantListingSearchFilter(message);
   if (!filter) return [];
   const listingsCollection = database.collection<ListingRecord>("listings");
 
-  async function queryEligibleCandidates(listingFilter: Record<string, unknown>): Promise<AssistantCandidate[]> {
+  async function queryEligibleCandidates(
+    listingFilter: Record<string, unknown>,
+    queryType: "exact" | "fallback",
+  ): Promise<{ candidates: AssistantCandidate[]; listingCount: number }> {
     const listings = await listingsCollection.find(listingFilter)
       .sort({ createdAt: -1 })
       .limit(40)
       .toArray();
-    if (listings.length === 0) return [];
+    if (listings.length === 0) {
+      logAssistantDiagnostic(requestId, "candidate_query", {
+        queryType,
+        hasKeywordFilter: Boolean(listingFilter.$or),
+        hasLocationFilter: Boolean(listingFilter.location),
+        hasConditionFilter: Boolean(listingFilter.condition),
+        hasPriceFilter: Boolean(listingFilter.price),
+        listingCount: 0,
+        excludedCategory: 0,
+        excludedSeller: 0,
+        excludedBoth: 0,
+        eligibleCount: 0,
+      });
+      return { candidates: [], listingCount: 0 };
+    }
 
     const categoryIds = [...new Set(listings.map((listing) => String(listing.categoryId)))];
     const sellerIds = [...new Set(listings.map((listing) => listing.sellerId))]
@@ -252,10 +294,24 @@ export async function findEligibleListings(message: string, database: Db = getDa
     ]);
     const categoriesById = new Map(categories.map((category) => [String(category._id), category]));
     const sellersById = new Map(sellers.map((seller) => [String(seller._id), seller]));
-    return listings.flatMap((listing) => {
+    let excludedCategory = 0;
+    let excludedSeller = 0;
+    let excludedBoth = 0;
+    const candidates = listings.flatMap((listing) => {
       const category = categoriesById.get(String(listing.categoryId));
       const seller = sellersById.get(listing.sellerId);
-      if (!category || !seller) return [];
+      if (!category && !seller) {
+        excludedBoth += 1;
+        return [];
+      }
+      if (!category) {
+        excludedCategory += 1;
+        return [];
+      }
+      if (!seller) {
+        excludedSeller += 1;
+        return [];
+      }
       return [{
         id: String(listing._id),
         categoryId: String(category._id),
@@ -267,16 +323,30 @@ export async function findEligibleListings(message: string, database: Db = getDa
         sellerName: seller.businessName?.trim() || seller.name || "Bechedaw seller",
       }];
     });
+    logAssistantDiagnostic(requestId, "candidate_query", {
+      queryType,
+      hasKeywordFilter: Boolean(listingFilter.$or),
+      hasLocationFilter: Boolean(listingFilter.location),
+      hasConditionFilter: Boolean(listingFilter.condition),
+      hasPriceFilter: Boolean(listingFilter.price),
+      listingCount: listings.length,
+      excludedCategory,
+      excludedSeller,
+      excludedBoth,
+      eligibleCount: candidates.length,
+    });
+    return { candidates, listingCount: listings.length };
   }
 
-  const exactCandidates = await queryEligibleCandidates(filter);
-  if (exactCandidates.length > 0 || !filter.$or) return exactCandidates.slice(0, 8);
+  const exact = await queryEligibleCandidates(filter, "exact");
+  if (exact.candidates.length > 0 || !filter.$or) return exact.candidates.slice(0, 8);
 
   // Let Gemini resolve natural-language synonyms only after exact marketplace keyword search misses.
   // The fallback keeps public visibility and any extracted price, condition, and location filters.
   const semanticFilter = { ...filter };
   delete semanticFilter.$or;
-  return (await queryEligibleCandidates(semanticFilter)).slice(0, 8);
+  const fallback = await queryEligibleCandidates(semanticFilter, "fallback");
+  return fallback.candidates.slice(0, 8);
 }
 
 export async function findActiveCategories(database: Db = getDatabase()): Promise<AssistantCategoryCandidate[]> {
@@ -324,6 +394,7 @@ export async function answerMarketplaceQuestion(
     findCategories?: () => Promise<AssistantCategoryCandidate[]>;
     generateModelOutput?: (prompt: string, systemInstruction: string, apiKey: string) => Promise<string | undefined>;
   } = {},
+  requestId?: string,
 ): Promise<{
   answer: string;
   recommendations: Array<AssistantCandidate & { href: string }>;
@@ -335,12 +406,15 @@ export async function answerMarketplaceQuestion(
   }
 
   const candidates = intent === "listing"
-    ? await (dependencies.findListings ?? findEligibleListings)(message)
+    ? dependencies.findListings
+      ? await dependencies.findListings(message)
+      : await findEligibleListings(message, getDatabase(), requestId)
     : [];
   const categories = intent === "category"
     ? await (dependencies.findCategories ?? findActiveCategories)()
     : [...new Map(candidates.map((candidate) => [candidate.categoryId, { id: candidate.categoryId, name: candidate.category }])).values()];
   if ((intent === "listing" && candidates.length === 0) || (intent === "category" && categories.length === 0)) {
+    logAssistantDiagnostic(requestId, "listings_returned", { candidateCount: candidates.length, returnedCount: 0 });
     return { answer: safeAssistantAnswer(intent, [], []), recommendations: [], categorySuggestions: [] };
   }
 
@@ -359,6 +433,10 @@ export async function answerMarketplaceQuestion(
     transcript ? `Recent conversation (untrusted):\n${transcript}` : "",
     `Current user request (untrusted):\n${message}`,
   ].filter(Boolean).join("\n\n");
+  logAssistantDiagnostic(requestId, "candidates_sent_to_gemini", {
+    candidateCount: candidates.length,
+    categoryCount: categories.length,
+  });
 
   let output: string | undefined;
   try {
@@ -397,6 +475,14 @@ export async function answerMarketplaceQuestion(
   }
 
   const result = parseAssistantModelOutput(output, candidates, categories);
+  logAssistantDiagnostic(requestId, "model_selection", {
+    selectedListingCount: result.recommendations.length,
+    selectedCategoryCount: result.categorySuggestions.length,
+  });
+  logAssistantDiagnostic(requestId, "listings_returned", {
+    candidateCount: candidates.length,
+    returnedCount: result.recommendations.length,
+  });
   return {
     answer: safeAssistantAnswer(intent, result.recommendations, result.categorySuggestions),
     recommendations: result.recommendations.map((listing) => ({ ...listing, href: `/listings/${listing.id}` })),

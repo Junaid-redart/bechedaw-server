@@ -1,7 +1,8 @@
+import { randomUUID } from "node:crypto";
 import { Router, type Response } from "express";
 import { z } from "zod";
 import { requireAuthentication, requireBuyerAccess } from "../auth/auth.middleware.js";
-import { answerMarketplaceQuestion, AssistantServiceError } from "./assistant.service.js";
+import { answerMarketplaceQuestion, AssistantServiceError, detectAssistantIntent } from "./assistant.service.js";
 
 export const assistantRouter = Router();
 
@@ -27,8 +28,17 @@ assistantRouter.post("/", requireAuthentication, requireBuyerAccess, async (requ
     sendValidationError(response, parsed.error);
     return;
   }
+  const requestId = randomUUID();
+  console.info(JSON.stringify({
+    route: "/api/assistant",
+    requestId,
+    stage: "request_received",
+    intent: detectAssistantIntent(parsed.data.message),
+    messageLength: parsed.data.message.length,
+    historyCount: parsed.data.history.length,
+  }));
   try {
-    response.json(await answerMarketplaceQuestion(parsed.data.message, parsed.data.history));
+    response.json(await answerMarketplaceQuestion(parsed.data.message, parsed.data.history, {}, requestId));
   } catch (error) {
     if (error instanceof AssistantServiceError) {
       response.status(error.statusCode).json({ error: error.code, message: error.message });
