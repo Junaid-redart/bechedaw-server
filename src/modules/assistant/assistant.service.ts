@@ -1,4 +1,4 @@
-import { GoogleGenAI, Type } from "@google/genai";
+import { GoogleGenAI, Type, type HttpOptions, type HttpRetryOptions } from "@google/genai";
 import { ObjectId, type Db } from "mongodb";
 import { z } from "zod";
 import { env } from "../../config/env.js";
@@ -134,6 +134,48 @@ const assistantInstructions = [
   "Never return prose, product claims, prices, stock or availability claims, seller details, or policies.",
   "Return exactly the JSON fields listingIds and categoryIds. Return empty arrays when no supplied record is suitable.",
 ].join(" ");
+
+const geminiRetryOptions: HttpRetryOptions = {
+  attempts: 3,
+  initialDelay: 0.5,
+  maxDelay: 2,
+  expBase: 2,
+  jitter: 1,
+  httpStatusCodes: [408, 429, 500, 502, 503, 504],
+};
+
+export async function generateGeminiModelOutput(
+  prompt: string,
+  systemInstruction: string,
+  apiKey: string,
+  fetchImplementation?: NonNullable<HttpOptions["fetch"]>,
+): Promise<string | undefined> {
+  const httpOptions: HttpOptions = {
+    timeout: 45_000,
+    retryOptions: geminiRetryOptions,
+    ...(fetchImplementation ? { fetch: fetchImplementation } : {}),
+  };
+  const client = new GoogleGenAI({ apiKey, httpOptions });
+  const response = await client.models.generateContent({
+    model: env.geminiModel,
+    contents: prompt,
+    config: {
+      systemInstruction,
+      responseMimeType: "application/json",
+      responseSchema: {
+        type: Type.OBJECT,
+        properties: {
+          listingIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+          categoryIds: { type: Type.ARRAY, items: { type: Type.STRING } },
+        },
+        required: ["listingIds", "categoryIds"],
+      },
+      temperature: 0.2,
+      maxOutputTokens: 256,
+    },
+  });
+  return response.text;
+}
 
 function assistantStackLocation(error: unknown): string {
   if (!(error instanceof Error) || !error.stack) return "unavailable";
@@ -508,26 +550,7 @@ export async function answerMarketplaceQuestion(
     if (dependencies.generateModelOutput) {
       output = await dependencies.generateModelOutput(prompt, assistantInstructions, apiKey);
     } else {
-      const client = new GoogleGenAI({ apiKey, httpOptions: { timeout: 12_000 } });
-      const response = await client.models.generateContent({
-        model: env.geminiModel,
-        contents: prompt,
-        config: {
-          systemInstruction: assistantInstructions,
-          responseMimeType: "application/json",
-          responseSchema: {
-            type: Type.OBJECT,
-            properties: {
-              listingIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-              categoryIds: { type: Type.ARRAY, items: { type: Type.STRING } },
-            },
-            required: ["listingIds", "categoryIds"],
-          },
-          temperature: 0.2,
-          maxOutputTokens: 256,
-        },
-      });
-      output = response.text;
+      output = await generateGeminiModelOutput(prompt, assistantInstructions, apiKey);
     }
   } catch (error) {
     const knownProviderErrorNames = new Set(["ApiError", "Error", "TypeError", "AbortError", "TimeoutError"]);

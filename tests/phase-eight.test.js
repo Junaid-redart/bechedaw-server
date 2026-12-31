@@ -10,6 +10,7 @@ import {
   detectAssistantIntent,
   findActiveCategories,
   findEligibleListings,
+  generateGeminiModelOutput,
   parseAssistantModelOutput,
 } from "../dist/modules/assistant/assistant.service.js";
 import {
@@ -586,6 +587,84 @@ test("Gemini mocked successful generation returns only supplied canonical listin
     },
   }, "test-successful-provider");
   assert.deepEqual(response.recommendations, [{ ...listing, href: `/listings/${listing.id}` }]);
+});
+
+test("Gemini SDK retries only configured transient HTTP statuses and then returns generated text", async () => {
+  const retryableStatuses = [408, 429, 500, 502, 503, 504];
+  for (const transientStatus of retryableStatuses) {
+    let calls = 0;
+    const output = await generateGeminiModelOutput(
+      "Select the supplied listing IDs.",
+      "Return valid JSON only.",
+      "mocked-key-never-used-for-network",
+      async () => {
+        calls += 1;
+        if (calls === 1) {
+          return new Response(JSON.stringify({ error: {
+            code: transientStatus,
+            status: "UNAVAILABLE",
+            message: "Transient mocked provider error.",
+          } }), {
+            status: transientStatus,
+            headers: { "content-type": "application/json" },
+          });
+        }
+        return new Response(JSON.stringify({
+          candidates: [{
+            content: { role: "model", parts: [{ text: JSON.stringify({ listingIds: [], categoryIds: [] }) }] },
+            finishReason: "STOP",
+            index: 0,
+          }],
+        }), { headers: { "content-type": "application/json" } });
+      },
+    );
+    assert.equal(calls, 2, `HTTP ${transientStatus} should be retried once`);
+    assert.equal(output, "{\"listingIds\":[],\"categoryIds\":[]}");
+  }
+});
+
+test("Gemini SDK does not retry permanent HTTP errors", async () => {
+  for (const permanentStatus of [400, 401, 403, 404]) {
+    let calls = 0;
+    await assert.rejects(generateGeminiModelOutput(
+      "Select the supplied listing IDs.",
+      "Return valid JSON only.",
+      "mocked-key-never-used-for-network",
+      async () => {
+        calls += 1;
+        return new Response(JSON.stringify({ error: {
+          code: permanentStatus,
+          status: "INVALID_ARGUMENT",
+          message: "Permanent mocked provider error.",
+        } }), {
+          status: permanentStatus,
+          headers: { "content-type": "application/json" },
+        });
+      },
+    ), (error) => error.status === permanentStatus);
+    assert.equal(calls, 1, `HTTP ${permanentStatus} should not be retried`);
+  }
+});
+
+test("Gemini SDK makes no more than two retries for a persistent transient error", async () => {
+  let calls = 0;
+  await assert.rejects(generateGeminiModelOutput(
+    "Select the supplied listing IDs.",
+    "Return valid JSON only.",
+    "mocked-key-never-used-for-network",
+    async () => {
+      calls += 1;
+      return new Response(JSON.stringify({ error: {
+        code: 503,
+        status: "UNAVAILABLE",
+        message: "Persistent mocked provider error.",
+      } }), {
+        status: 503,
+        headers: { "content-type": "application/json" },
+      });
+    },
+  ), (error) => error.status === 503);
+  assert.equal(calls, 3, "attempts includes the initial request plus exactly two retries");
 });
 
 test("seller monthly analytics uses a mocked paid-order pipeline and zero-fills months", async () => {
