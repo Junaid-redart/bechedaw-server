@@ -488,20 +488,104 @@ test("category suggestions are selected from actual active categories and return
   assert.deepEqual(response.categorySuggestions, [category]);
 });
 
-test("Gemini provider failures map to a safe service error", async () => {
-  const originalConsoleError = console.error;
-  console.error = () => {};
+test("Gemini provider errors log sanitized HTTP diagnostics and retain a safe client error", async () => {
+  const providerFailures = [
+    {
+      httpStatus: 400,
+      code: 400,
+      status: "INVALID_ARGUMENT",
+      message: "Invalid request for Ada Example, 17 Fictional Road, ada@example.test, +1 555 123 4567, key mock-key-marker-never-log; prompt: Find the private listing for Ada.",
+    },
+    { httpStatus: 401, code: 401, status: "UNAUTHENTICATED", message: "API key: mock-key-marker-never-log" },
+    { httpStatus: 403, code: 403, status: "PERMISSION_DENIED", message: "Model access denied for buyer@example.test at +1 555 123 4567." },
+    { httpStatus: 429, code: 429, status: "RESOURCE_EXHAUSTED", message: "Quota exceeded." },
+    { httpStatus: 503, code: 503, status: "UNAVAILABLE", message: "Provider temporarily unavailable.", errorName: "Ada Example" },
+    { httpStatus: 99, code: 400, status: "INVALID_ARGUMENT", message: "Out-of-range status." },
+    { httpStatus: 600, code: 400, status: "INVALID_ARGUMENT", message: "Out-of-range status." },
+    { httpStatus: 401.5, code: 400, status: "INVALID_ARGUMENT", message: "Non-integer status." },
+  ];
+  const originalConsoleInfo = console.info;
+  const diagnostics = [];
+  console.info = (line) => diagnostics.push(JSON.parse(line));
   try {
-    await assert.rejects(answerMarketplaceQuestion("Which category should I browse?", [], {
-      apiKey: "test-only-placeholder",
-      findCategories: async () => [{ id: "0123456789abcdef01234567", name: "Photography" }],
-      generateModelOutput: async () => { throw new Error("provider detail must not escape"); },
-    }), (error) => error.code === "ASSISTANT_PROVIDER_FAILED"
-      && error.statusCode === 502
-      && !error.message.includes("provider detail"));
+    for (const failure of providerFailures) {
+      const requestId = `test-provider-${failure.httpStatus}`;
+      const providerErrorMessage = JSON.stringify({ error: {
+        code: failure.code,
+        status: failure.status,
+        message: failure.message,
+      } });
+      const providerError = Object.assign(new Error(providerErrorMessage), {
+        name: failure.errorName ?? "ApiError",
+        status: failure.httpStatus,
+      });
+      await assert.rejects(answerMarketplaceQuestion("Which categories should I browse?", [], {
+        apiKey: "mock-key-marker-never-log",
+        findCategories: async () => [{ id: "0123456789abcdef01234567", name: "Photography" }],
+        generateModelOutput: async () => { throw providerError; },
+      }, requestId), (error) => error.code === "ASSISTANT_PROVIDER_FAILED"
+        && error.statusCode === 502
+        && !error.message.includes("Invalid generation request")
+        && !error.message.includes("mock-key-marker-never-log"));
+
+      const diagnostic = diagnostics.find((entry) => entry.stage === "provider_failure" && entry.requestId === requestId);
+      assert.ok(diagnostic);
+      const expectedHttpStatus = Number.isInteger(failure.httpStatus) && failure.httpStatus >= 100 && failure.httpStatus <= 599
+        ? failure.httpStatus
+        : "unknown";
+      assert.equal(diagnostic.providerHttpStatus, expectedHttpStatus);
+      assert.equal(diagnostic.providerCode, failure.code);
+      assert.equal(diagnostic.providerStatus, failure.status);
+      assert.equal(diagnostic.apiKeyPresent, true);
+      assert.equal(diagnostic.errorName, failure.errorName ? "ProviderError" : "ApiError");
+      assert.equal(JSON.stringify(diagnostic).includes(requestId), true);
+      assert.deepEqual(Object.keys(diagnostic).sort(), [
+        "apiKeyPresent",
+        "errorName",
+        "providerCode",
+        "providerHttpStatus",
+        "providerStatus",
+        "requestId",
+        "stage",
+      ]);
+    }
+    const serializedDiagnostics = JSON.stringify(diagnostics);
+    for (const sensitiveMarker of [
+      "mock-key-marker-never-log",
+      "ada@example.test",
+      "555 123 4567",
+      "Ada Example",
+      "17 Fictional Road",
+      "Find the private listing for Ada",
+      "Invalid request for Ada Example",
+    ]) {
+      assert.equal(serializedDiagnostics.includes(sensitiveMarker), false, sensitiveMarker);
+    }
   } finally {
-    console.error = originalConsoleError;
+    console.info = originalConsoleInfo;
   }
+});
+
+test("Gemini mocked successful generation returns only supplied canonical listings", async () => {
+  const listing = {
+    id: "0123456789abcdef01234567",
+    categoryId: "1123456789abcdef01234567",
+    title: "Existing approved camera",
+    price: 18_000,
+    condition: "used",
+    location: "Dhaka",
+    category: "Photography",
+    sellerName: "Approved seller",
+  };
+  const response = await answerMarketplaceQuestion("Find a used camera", [], {
+    apiKey: "mocked-key-presence-only",
+    findListings: async () => [listing],
+    generateModelOutput: async (prompt) => {
+      assert.match(prompt, /Existing approved camera/);
+      return JSON.stringify({ listingIds: [listing.id], categoryIds: [] });
+    },
+  }, "test-successful-provider");
+  assert.deepEqual(response.recommendations, [{ ...listing, href: `/listings/${listing.id}` }]);
 });
 
 test("seller monthly analytics uses a mocked paid-order pipeline and zero-fills months", async () => {

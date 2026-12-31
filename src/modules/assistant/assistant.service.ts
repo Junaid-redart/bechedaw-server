@@ -31,6 +31,7 @@ type AssistantDiagnosticStage =
   | "request_received"
   | "candidate_query"
   | "candidates_sent_to_gemini"
+  | "provider_failure"
   | "model_selection"
   | "listings_returned";
 
@@ -45,6 +46,70 @@ function logAssistantDiagnostic(
     stage,
     ...fields,
   }));
+}
+
+function geminiProviderDiagnostic(error: unknown): {
+  providerHttpStatus: number | "unknown";
+  providerCode: string | number;
+  providerStatus: string;
+} {
+  const errorRecord = typeof error === "object" && error !== null
+    ? error as Record<string, unknown>
+    : {};
+  const rawHttpStatus = errorRecord.status;
+  const httpStatus = typeof rawHttpStatus === "number"
+    && Number.isInteger(rawHttpStatus)
+    && rawHttpStatus >= 100
+    && rawHttpStatus <= 599
+    ? rawHttpStatus
+    : "unknown";
+  let providerError: Record<string, unknown> = {};
+  const message = error instanceof Error ? error.message : undefined;
+  if (typeof message === "string") {
+    try {
+      const decoded: unknown = JSON.parse(message);
+      if (typeof decoded === "object" && decoded !== null && "error" in decoded) {
+        const providerPayload = (decoded as { error?: unknown }).error;
+        if (typeof providerPayload === "object" && providerPayload !== null) {
+          providerError = providerPayload as Record<string, unknown>;
+        }
+      }
+    } catch {
+      // The SDK can also throw transport and timeout errors without a JSON API body.
+    }
+  }
+  const rawCode = providerError.code;
+  const knownProviderCodes = new Set([
+    "ABORTED",
+    "CANCELLED",
+    "DATA_LOSS",
+    "DEADLINE_EXCEEDED",
+    "FAILED_PRECONDITION",
+    "INTERNAL",
+    "INVALID_ARGUMENT",
+    "NOT_FOUND",
+    "PERMISSION_DENIED",
+    "RESOURCE_EXHAUSTED",
+    "UNAUTHENTICATED",
+    "UNAVAILABLE",
+    "UNKNOWN",
+    "UNIMPLEMENTED",
+    "http_error",
+  ]);
+  const providerCode = typeof rawCode === "number"
+    ? Number.isInteger(rawCode) && rawCode >= 400 && rawCode <= 599 ? rawCode : "unknown"
+    : typeof rawCode === "string" && knownProviderCodes.has(rawCode)
+      ? rawCode
+      : "unknown";
+  const rawStatus = providerError.status;
+  const providerStatus = typeof rawStatus === "string" && knownProviderCodes.has(rawStatus)
+    ? rawStatus
+    : "unknown";
+  return {
+    providerHttpStatus: httpStatus,
+    providerCode,
+    providerStatus,
+  };
 }
 
 export type AssistantIntent =
@@ -465,8 +530,17 @@ export async function answerMarketplaceQuestion(
       output = response.text;
     }
   } catch (error) {
-    const errorName = error instanceof Error ? error.name : "UnknownError";
-    logAssistantError(errorName, "Gemini generation failed.", error);
+    const knownProviderErrorNames = new Set(["ApiError", "Error", "TypeError", "AbortError", "TimeoutError"]);
+    const errorName = error instanceof Error && knownProviderErrorNames.has(error.name)
+      ? error.name
+      : "ProviderError";
+    console.info(JSON.stringify({
+      requestId: requestId ?? "unavailable",
+      stage: "provider_failure",
+      apiKeyPresent: Boolean(apiKey),
+      errorName,
+      ...geminiProviderDiagnostic(error),
+    }));
     throw new AssistantServiceError(
       "ASSISTANT_PROVIDER_FAILED",
       "The assistant could not respond right now. Please try again shortly.",
