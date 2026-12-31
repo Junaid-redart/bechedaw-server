@@ -320,8 +320,20 @@ test("seller monthly analytics uses a mocked paid-order pipeline and zero-fills 
   assert.deepEqual(pipeline[1].$group.revenue.$sum.$cond[0], { $eq: ["$paymentStatus", "paid"] });
 });
 
-test("admin analytics combines approved sellers and pending applications", async () => {
+test("admin analytics counts approved and pending seller accounts once, with or without applications", async () => {
   const aggregateCalls = [];
+  const sellerAccounts = [
+    { id: "approved-seller", role: "seller", sellerStatus: "approved" },
+    { id: "pending-with-application", role: "seller", sellerStatus: "pending" },
+    { id: "pending-without-application", role: "seller", sellerStatus: "pending" },
+    { id: "pending-duplicate", role: "seller", sellerStatus: "pending" },
+    { id: "buyer-application", role: "user", sellerStatus: "none" },
+  ];
+  const pendingApplications = [
+    { userId: "pending-with-application", status: "pending" },
+    { userId: "pending-duplicate", status: "pending" },
+    { userId: "buyer-application", status: "pending" },
+  ];
   const database = {
     collection(name) {
       let aggregateIndex = 0;
@@ -344,12 +356,14 @@ test("admin analytics combines approved sellers and pending applications", async
         async countDocuments(filter) {
           if (name === "users" && !filter.role) return 10;
           if (name === "users" && filter.role === "seller") {
-            assert.equal(filter.sellerStatus, "approved");
-            return 3;
+            assert.deepEqual(filter.sellerStatus, { $in: ["pending", "approved"] });
+            return sellerAccounts.filter((account) =>
+              account.role === filter.role && filter.sellerStatus.$in.includes(account.sellerStatus),
+            ).length;
           }
           if (name === "sellerApplications") {
             assert.equal(filter.status, "pending");
-            return 2;
+            return pendingApplications.filter((application) => application.status === filter.status).length;
           }
           throw new Error(`Unexpected count collection: ${name}`);
         },
@@ -365,8 +379,8 @@ test("admin analytics combines approved sellers and pending applications", async
   const result = await getAdminDashboardAnalyticsFromDatabase(database, now);
   assert.deepEqual(result.overview, {
     totalUsers: 10,
-    totalSellers: 5,
-    pendingSellerApplications: 2,
+    totalSellers: 4,
+    pendingSellerApplications: 3,
     totalListings: 6,
     activeListings: 3,
     pendingListings: 1,

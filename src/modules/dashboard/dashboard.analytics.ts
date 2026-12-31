@@ -23,9 +23,9 @@ export function dashboardMonthRange(now: Date): { start: Date; end: Date } {
   };
 }
 
-export function sellerOverviewCounts(approvedSellerAccounts: number, pendingSellerApplications: number) {
+export function sellerOverviewCounts(totalSellerAccounts: number, pendingSellerApplications: number) {
   return {
-    totalSellers: approvedSellerAccounts + pendingSellerApplications,
+    totalSellers: totalSellerAccounts,
     pendingSellerApplications,
   };
 }
@@ -111,7 +111,7 @@ export async function getAdminDashboardAnalyticsFromDatabase(database: Db, now: 
   const orders = database.collection<OrderRecord>("orders");
   const [
     totalUsers,
-    totalApprovedSellers,
+    totalSellerAccounts,
     pendingSellerApplications,
     orderTotals,
     listingRows,
@@ -121,7 +121,10 @@ export async function getAdminDashboardAnalyticsFromDatabase(database: Db, now: 
     popularCategories,
   ] = await Promise.all([
     database.collection("users").countDocuments({}),
-    database.collection("users").countDocuments({ role: "seller", sellerStatus: "approved" }),
+    database.collection("users").countDocuments({
+      role: "seller",
+      sellerStatus: { $in: ["pending", "approved"] },
+    }),
     database.collection("sellerApplications").countDocuments({ status: "pending" }),
     orders.aggregate<{ totalOrders: number; totalRevenue: number }>([
       {
@@ -238,7 +241,7 @@ export async function getAdminDashboardAnalyticsFromDatabase(database: Db, now: 
   return {
     overview: {
       totalUsers,
-      ...sellerOverviewCounts(totalApprovedSellers, pendingSellerApplications),
+      ...sellerOverviewCounts(totalSellerAccounts, pendingSellerApplications),
       totalListings: listingRows.reduce((total, row) => total + row.count, 0),
       activeListings: (listingCounts.get("approved") ?? 0) + (listingCounts.get("active") ?? 0),
       pendingListings: listingCounts.get("pending") ?? 0,
