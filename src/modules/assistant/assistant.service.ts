@@ -3,6 +3,7 @@ import { ObjectId, type Db } from "mongodb";
 import { z } from "zod";
 import { env } from "../../config/env.js";
 import { getDatabase } from "../../config/database.js";
+import { buildListingFilter, listingSearchQuerySchema } from "../marketplace/listing-query.js";
 import type { CategoryRecord, ListingRecord } from "../marketplace/marketplace.types.js";
 
 export interface AssistantHistoryMessage {
@@ -152,9 +153,8 @@ export function assistantListingSearchFilter(message: string): Record<string, un
         && !["like", "new", "refurbished"].includes(term)),
   )].slice(0, 5);
   const budget = message.match(/\b(?:under|below|less than|up to|maximum|max)\s*(?:bdt|taka|tk|৳)?\s*([\d,]+(?:\.\d{1,2})?)/i);
-  if (terms.length === 0 && !condition && !budget && !location) return null;
-
-  const filter: Record<string, unknown> = { status: "approved", deletedAt: { $exists: false } };
+  const publicQuery = listingSearchQuerySchema.parse({ limit: "40" });
+  const filter: Record<string, unknown> = { ...buildListingFilter(publicQuery, "public") };
   if (terms.length > 0) {
     filter.$or = terms.flatMap((term) => {
       const expression = new RegExp(escapeRegex(term), "i");
@@ -222,49 +222,61 @@ export function parseAssistantModelOutput(
 export async function findEligibleListings(message: string, database: Db = getDatabase()): Promise<AssistantCandidate[]> {
   const filter = assistantListingSearchFilter(message);
   if (!filter) return [];
-  const listings = await database.collection<ListingRecord>("listings")
-    .find(filter)
-    .sort({ createdAt: -1 })
-    .limit(40)
-    .toArray();
-  if (listings.length === 0) return [];
+  const listingsCollection = database.collection<ListingRecord>("listings");
 
-  const categoryIds = [...new Set(listings.map((listing) => String(listing.categoryId)))];
-  const sellerIds = [...new Set(listings.map((listing) => listing.sellerId))]
-    .filter((id) => /^[\da-f]{24}$/i.test(id))
-    .map((id) => new ObjectId(id));
-  const [categories, sellers] = await Promise.all([
-    database.collection<CategoryRecord>("categories")
-      .find({ _id: { $in: categoryIds.map((id) => new ObjectId(id)) }, isActive: true })
-      .project({ name: 1 })
-      .toArray(),
-    database.collection<{ _id: ObjectId; name?: string }>("users")
-      .find({
-        _id: { $in: sellerIds },
-        role: "seller",
-        sellerStatus: "approved",
-        isBanned: false,
-      })
-      .project({ name: 1 })
-      .toArray(),
-  ]);
-  const categoriesById = new Map(categories.map((category) => [String(category._id), category]));
-  const sellersById = new Map(sellers.map((seller) => [String(seller._id), seller]));
-  return listings.flatMap((listing) => {
-    const category = categoriesById.get(String(listing.categoryId));
-    const seller = sellersById.get(listing.sellerId);
-    if (!category || !seller) return [];
-    return [{
-      id: String(listing._id),
-      categoryId: String(category._id),
-      title: listing.title,
-      price: listing.price,
-      condition: listing.condition,
-      location: listing.location,
-      category: category.name,
-      sellerName: seller.name ?? "Bechedaw seller",
-    }];
-  }).slice(0, 8);
+  async function queryEligibleCandidates(listingFilter: Record<string, unknown>): Promise<AssistantCandidate[]> {
+    const listings = await listingsCollection.find(listingFilter)
+      .sort({ createdAt: -1 })
+      .limit(40)
+      .toArray();
+    if (listings.length === 0) return [];
+
+    const categoryIds = [...new Set(listings.map((listing) => String(listing.categoryId)))];
+    const sellerIds = [...new Set(listings.map((listing) => listing.sellerId))]
+      .filter((id) => /^[\da-f]{24}$/i.test(id))
+      .map((id) => new ObjectId(id));
+    const [categories, sellers] = await Promise.all([
+      database.collection<CategoryRecord>("categories")
+        .find({ _id: { $in: categoryIds.map((id) => new ObjectId(id)) }, isActive: true })
+        .project({ name: 1 })
+        .toArray(),
+      database.collection<{ _id: ObjectId; name?: string; businessName?: string }>("users")
+        .find({
+          _id: { $in: sellerIds },
+          role: "seller",
+          sellerStatus: "approved",
+          isBanned: false,
+        })
+        .project({ name: 1, businessName: 1 })
+        .toArray(),
+    ]);
+    const categoriesById = new Map(categories.map((category) => [String(category._id), category]));
+    const sellersById = new Map(sellers.map((seller) => [String(seller._id), seller]));
+    return listings.flatMap((listing) => {
+      const category = categoriesById.get(String(listing.categoryId));
+      const seller = sellersById.get(listing.sellerId);
+      if (!category || !seller) return [];
+      return [{
+        id: String(listing._id),
+        categoryId: String(category._id),
+        title: listing.title,
+        price: listing.price,
+        condition: listing.condition,
+        location: listing.location,
+        category: category.name,
+        sellerName: seller.businessName?.trim() || seller.name || "Bechedaw seller",
+      }];
+    });
+  }
+
+  const exactCandidates = await queryEligibleCandidates(filter);
+  if (exactCandidates.length > 0 || !filter.$or) return exactCandidates.slice(0, 8);
+
+  // Let Gemini resolve natural-language synonyms only after exact marketplace keyword search misses.
+  // The fallback keeps public visibility and any extracted price, condition, and location filters.
+  const semanticFilter = { ...filter };
+  delete semanticFilter.$or;
+  return (await queryEligibleCandidates(semanticFilter)).slice(0, 8);
 }
 
 export async function findActiveCategories(database: Db = getDatabase()): Promise<AssistantCategoryCandidate[]> {

@@ -178,6 +178,98 @@ test("eligible listing lookup filters availability and returns only canonical sa
   }]);
 });
 
+test("assistant retrieves marketplace products by keyword and budget, then falls back for natural-language synonyms", async () => {
+  const categoryId = new ObjectId();
+  const sellerObjectId = new ObjectId();
+  const sellerId = String(sellerObjectId);
+  const listingRecords = [
+    {
+      _id: new ObjectId(), categoryId, title: "Android mobile phone", description: "Pre-owned handset with charger.",
+      price: 18_000, condition: "used", location: "Dhaka", sellerId, status: "approved", createdAt: now,
+    },
+    {
+      _id: new ObjectId(), categoryId, title: "Android phone with larger storage", description: "Lightly used phone.",
+      price: 33_000, condition: "used", location: "Dhaka", sellerId, status: "approved", createdAt: now,
+    },
+    {
+      _id: new ObjectId(), categoryId, title: "Budget smartphone", description: "Affordable phone.",
+      price: 12_000, condition: "used", location: "Dhaka", sellerId, status: "pending", createdAt: now,
+    },
+  ];
+  const listingQueries = [];
+  const database = {
+    collection(name) {
+      if (name === "listings") return {
+        find(filter) {
+          listingQueries.push(filter);
+          return {
+            sort() { return this; },
+            limit() { return this; },
+            async toArray() {
+              return listingRecords.filter((listing) => {
+                if (filter.status && listing.status !== filter.status) return false;
+                if (filter.deletedAt?.$exists === false && listing.deletedAt !== undefined) return false;
+                if (filter.price?.$lte !== undefined && listing.price > filter.price.$lte) return false;
+                if (filter.$or && !filter.$or.some((condition) => {
+                  const [field, expression] = Object.entries(condition)[0];
+                  return expression.test(listing[field]);
+                })) return false;
+                return true;
+              });
+            },
+          };
+        },
+      };
+      if (name === "categories") return {
+        find(filter) {
+          return {
+            project() { return this; },
+            async toArray() {
+              return filter.isActive
+                ? [{ _id: categoryId, name: "Electronics" }]
+                : [];
+            },
+          };
+        },
+      };
+      if (name === "users") return {
+        find(filter) {
+          assert.equal(filter.role, "seller");
+          assert.equal(filter.sellerStatus, "approved");
+          assert.equal(filter.isBanned, false);
+          return {
+            project() { return this; },
+          async toArray() { return [{ _id: sellerObjectId, name: "Seller owner", businessName: "Demo Electronics" }]; },
+          };
+        },
+      };
+      throw new Error(`Unexpected collection: ${name}`);
+    },
+  };
+
+  const keywordResults = await findEligibleListings("Find an Android phone", database);
+  assert.equal(keywordResults.length, 2);
+  assert.ok(keywordResults.every((listing) => listing.category === "Electronics" && listing.sellerName === "Demo Electronics"));
+
+  const budgetResults = await findEligibleListings("Find a phone under BDT 20,000", database);
+  assert.deepEqual(budgetResults.map((listing) => listing.price), [18_000]);
+
+  const broadResults = await findEligibleListings("Show me products", database);
+  assert.equal(broadResults.length, 2);
+
+  const synonymResults = await findEligibleListings("Can you recommend a smartphone under BDT 20,000?", database);
+  assert.deepEqual(synonymResults.map((listing) => listing.price), [18_000]);
+  assert.equal(listingQueries.length, 5);
+  assert.equal(listingQueries[2].$or, undefined);
+  assert.deepEqual(listingQueries[2].status, "approved");
+  assert.deepEqual(listingQueries[2].deletedAt, { $exists: false });
+  assert.ok(listingQueries[3].$or);
+  assert.equal(listingQueries[4].$or, undefined);
+  assert.deepEqual(listingQueries[4].price, { $lte: 20_000 });
+  assert.equal(listingQueries[4].status, "approved");
+  assert.deepEqual(listingQueries[4].deletedAt, { $exists: false });
+});
+
 test("empty eligible listing matches return a safe empty response without calling Gemini", async () => {
   let providerCalled = false;
   const response = await answerMarketplaceQuestion("Do you have a used bicycle?", [], {
