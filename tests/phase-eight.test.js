@@ -453,6 +453,49 @@ test("assistant accepts only canonical listing/category IDs and rejects model pr
   }), [], [category]), { code: "ASSISTANT_RESPONSE_INVALID" });
 });
 
+test("assistant accepts Gemini JSON wrapped in a markdown code fence", () => {
+  const listing = {
+    id: "0123456789abcdef01234567",
+    categoryId: "1123456789abcdef01234567",
+    title: "Used camera",
+    price: 18_000,
+    condition: "used",
+    location: "Dhaka",
+    category: "Photography",
+    sellerName: "Seller",
+  };
+  const output = [String.fromCharCode(96).repeat(3) + "json",
+    JSON.stringify({ listingIds: [listing.id], categoryIds: [] }),
+    String.fromCharCode(96).repeat(3)].join("\n");
+  assert.deepEqual(parseAssistantModelOutput(output, [listing]), {
+    recommendations: [listing],
+    categorySuggestions: [],
+  });
+});
+
+test("assistant falls back to retrieved eligible listings when Gemini output is unusable", async () => {
+  const candidates = Array.from({ length: 4 }, (_, index) => ({
+    id: `0123456789abcdef0123456${index}`,
+    categoryId: "1123456789abcdef01234567",
+    title: `Verified listing ${index + 1}`,
+    price: 1000 + index,
+    condition: "used",
+    location: "Dhaka",
+    category: "Electronics",
+    sellerName: "Verified Seller",
+  }));
+  const response = await answerMarketplaceQuestion("Show me available products", [], {
+    apiKey: "test-only-placeholder",
+    findListings: async () => candidates,
+    generateModelOutput: async () => [String.fromCharCode(96).repeat(3) + "json", "{not-json", String.fromCharCode(96).repeat(3)].join("\n"),
+  });
+  assert.deepEqual(response.recommendations, candidates.slice(0, 3).map((listing) => ({
+    ...listing,
+    href: `/listings/${listing.id}`,
+  })));
+  assert.match(response.answer, /eligible listings match/i);
+});
+
 test("all FAQ answers are server-authored and cannot contain model product claims", async () => {
   let providerCalled = false;
   const response = await answerMarketplaceQuestion("How do payments work?", [], {

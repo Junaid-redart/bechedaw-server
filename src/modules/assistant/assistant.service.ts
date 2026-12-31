@@ -305,7 +305,9 @@ export function parseAssistantModelOutput(
 ): { recommendations: AssistantCandidate[]; categorySuggestions: AssistantCategoryCandidate[] } {
   let decoded: unknown;
   try {
-    decoded = JSON.parse(output ?? "");
+    const responseText = (output ?? "").replace(/^\uFEFF/, "").trim();
+    const fencedJson = responseText.match(/^```(?:json)?\s*([\s\S]*?)\s*```$/i);
+    decoded = JSON.parse(fencedJson?.[1]?.trim() ?? responseText);
   } catch (error) {
     logAssistantError(error instanceof Error ? error.name : "UnknownError", "Gemini returned malformed JSON.", error);
     throw new AssistantServiceError(
@@ -571,7 +573,18 @@ export async function answerMarketplaceQuestion(
     );
   }
 
-  const result = parseAssistantModelOutput(output, candidates, categories);
+  let result: { recommendations: AssistantCandidate[]; categorySuggestions: AssistantCategoryCandidate[] };
+  try {
+    result = parseAssistantModelOutput(output, candidates, categories);
+  } catch (error) {
+    if (!(error instanceof AssistantServiceError) || error.code !== "ASSISTANT_RESPONSE_INVALID") {
+      throw error;
+    }
+    result = {
+      recommendations: intent === "listing" ? candidates.slice(0, 3) : [],
+      categorySuggestions: intent === "category" ? categories.slice(0, 3) : [],
+    };
+  }
   logAssistantDiagnostic(requestId, "model_selection", {
     selectedListingCount: result.recommendations.length,
     selectedCategoryCount: result.categorySuggestions.length,
